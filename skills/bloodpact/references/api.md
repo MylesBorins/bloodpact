@@ -11,7 +11,7 @@
 - `Module { pub env: u64, pub exports: u64 }`: passed to `bloodpact.init`; call `m.export_fn("jsName", id)?`.
 - `Deferred { pub raw: u64 }` and `PromisePair { pub deferred: Deferred, pub promise: Value }`.
 
-## `bloodpact.Js` Service Operations
+## `bloodpact.Node` Service Operations
 
 Every op fails with `{ bloodpact.Error }`.
 
@@ -74,25 +74,25 @@ Every op fails with `{ bloodpact.Error }`.
 @derive(Copy)
 priv struct Counter { count: i64 }
 
-priv fn counter_new() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
-    let handle = std.hot.box_new(Counter { count: bloodpact.Js.arg_i64(0)? })
-    bloodpact.Js.external(handle)?
+priv fn counter_new() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
+    let handle = std.hot.box_new(Counter { count: bloodpact.Node.arg_i64(0)? })
+    bloodpact.Node.external(handle)?
 }
 
-priv fn counter_add() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
-    let handle = bloodpact.Js.arg_external(0)?
-    let delta = bloodpact.Js.arg_i64(1)?
+priv fn counter_add() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
+    let handle = bloodpact.Node.arg_external(0)?
+    let delta = bloodpact.Node.arg_i64(1)?
     let .Some(next) = std.hot.try_with_box_mut<Counter, i64>(handle) { mut c =>
         c.count += delta
         c.count
     } else {
         fail bloodpact.Error.message("Counter handle has been dropped")
     }
-    bloodpact.Js.int64(next)?
+    bloodpact.Node.int64(next)?
 }
 
-priv fn counter_drop() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
-    bloodpact.Js.boolean(std.hot.try_box_drop<Counter>(bloodpact.Js.arg_external(0)?))?
+priv fn counter_drop() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
+    bloodpact.Node.boolean(std.hot.try_box_drop<Counter>(bloodpact.Node.arg_external(0)?))?
 }
 ```
 
@@ -109,8 +109,8 @@ priv fn sum_up_to(n: i64) -> i64 {
     acc
 }
 
-priv fn async_sum() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
-    bloodpact.Js.spawn_async_i64("my_addon.asyncSum", 0, bloodpact.Js.arg_i64(0)?)?
+priv fn async_sum() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
+    bloodpact.Node.spawn_async_i64("my_addon.asyncSum", 0, bloodpact.Node.arg_i64(0)?)?
 }
 
 @c_fn("bloodpact_async_i64_exec")

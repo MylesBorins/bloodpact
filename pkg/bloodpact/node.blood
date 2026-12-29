@@ -6,10 +6,10 @@ priv fn check_status(status: i32, context: str) fails { Error } {
     }
 }
 
-/// First-class Blood service representing the active JavaScript runtime context.
-/// Handlers declare `needs { bloodpact.Js } fails { bloodpact.Error }` — no manual
+/// First-class Blood service representing the active Node-API runtime context.
+/// Handlers declare `needs { bloodpact.Node } fails { bloodpact.Error }` — no manual
 /// context threading, no raw FFI types, and swappable with a test layer in `blood test`.
-pub service Js {
+pub service Node {
     // Arguments
     fn argc() -> u64 fails { Error }
     fn args() -> Vec<Value> fails { Error }
@@ -208,8 +208,8 @@ priv fn raw_array_len(env: u64, arr: Value) -> u64 needs { bloodpact.sys.Napi } 
     out.to_u64()
 }
 
-/// Live Node-API implementation of `bloodpact.Js`.
-pub layer Js.Live(env: u64, info: u64): Js needs { bloodpact.sys.Napi } {
+/// Live Node-API implementation of `bloodpact.Node`.
+pub layer Live(env: u64, info: u64): Node needs { bloodpact.sys.Napi } {
     fn argc() -> u64 fails { Error } { raw_argc(env, info)? }
     fn args() -> Vec<Value> fails { Error } { raw_args(env, info)? }
     fn arg(idx: u64) -> Value fails { Error } { raw_arg(env, info, idx)? }

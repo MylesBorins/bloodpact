@@ -9,7 +9,7 @@ Orientation, invariants, and workflow rules for contributors and AI agents worki
 ### Workspace layout
 
 - `workspace.blood`: Root Blood workspace with two members:
-  - `pkg/bloodpact`: Reusable Blood library (`sys.blood` raw N-API C ABI bindings, `types.blood` `Value`/`Kind`/`Error`, `js.blood` `pub service Js` + `layer Js.Live`, `lib.blood` module/dispatch/async helpers, `c/trampoline.c` pointer and memcpy helpers).
+  - `pkg/bloodpact`: Reusable Blood library (`sys.blood` raw N-API C ABI bindings, `types.blood` `Value`/`Kind`/`Error`, `node.blood` `pub service Node` + `layer Live`, `lib.blood` module/dispatch/async helpers, `c/trampoline.c` pointer and memcpy helpers).
   - `pkg/core`: Self-hosted Blood addon powering the CLI (`manifest.blood` manifest parser, export scanner, ESM/`.d.ts` generator; `distribute.blood` platform-aware loader, per-target `package.json`, and CI/Release workflow generators; `lib.blood` N-API exports and integration test handlers).
 - `bin/bloodpact.mjs`: Thin zero-dependency Node ESM bootstrapper (`new`, `build`, `init-ci`, `bootstrap-npm`, `prepublish`, `check`, `test`, `clean`). Knows only the single build primitive (`blood build --emit staticlib` + platform `cc -shared` linking), bootstraps `.bloodpact/core.node` on first run, and delegates CLI logic to `pkg/core`.
 - `skills/bloodpact`: Bundled Agent Skill (`SKILL.md` + `references/api.md`) shipped in the npm package and installable via `npx skills add MylesBorins/bloodpact`.
@@ -17,7 +17,7 @@ Orientation, invariants, and workflow rules for contributors and AI agents worki
 
 ## Invariants
 
-1. **Idiomatic Blood capability API.** Extension handlers declare `needs { bloodpact.Js } fails { bloodpact.Error }`. Never thread a manual context handle through user functions and never leak `bloodpact.sys.Napi` or `std.Unsafe` into user code.
+1. **Idiomatic Blood capability API.** Extension handlers declare `needs { bloodpact.Node } fails { bloodpact.Error }`. Never thread a manual context handle through user functions and never leak `bloodpact.sys.Napi` or `std.Unsafe` into user code.
 2. **No `provide` inside `@c_fn` in `pkg/bloodpact`.** Blood forbids fetched external packages from calling `provide` on an `extern service` inside a `@c_fn`. Keep `@c_fn` entry points (`bloodpact_dispatch`, `bloodpact_async_i64_exec`, `bloodpact_async_i64_complete`) in the root consumer package, with `__attribute__((weak))` defaults in `pkg/bloodpact/c/trampoline.c` for optional callbacks.
 3. **Compile C sources with `-fPIC`.** `pkg/bloodpact/package.blood` must keep `c_flags: ["-fPIC"]` so `trampoline.c` links cleanly into shared `.node` libraries on Linux x64 and arm64.
 4. **Nullable C callbacks must use `Option<std.ffi.CFn<...>>`.** Passing `CFn.null()` to a non-`Option` FFI parameter traps on entry in Blood.
@@ -41,7 +41,7 @@ For Blood language/stdlib reference, run `blood guide`, `blood guide std`, `bloo
 
 1. **Branch + PR flow:** Always work on a feature branch, push, open a PR, wait for 3-platform CI (`macos-15`, `ubuntu-24.04`, `ubuntu-24.04-arm`) to pass, then merge. Do not push directly to `main`.
 2. **Separate version bumps:** Keep feature and fix commits separate from version-bump commits. Releases are cut with `npm version <patch|minor|major>` (signed tags) and published automatically to npm via OIDC Trusted Publishing on `v*` tags.
-3. **Docs style:** Keep `README.md`, `AGENTS.md`, and `skills/bloodpact/SKILL.md` plain, direct, and self-contained (no em-dashes, no unnecessary comparisons to other languages' binding frameworks). Keep `skills/bloodpact/` in sync when changing CLI flags or `bloodpact.Js` ops.
+3. **Docs style:** Keep `README.md`, `AGENTS.md`, and `skills/bloodpact/SKILL.md` plain, direct, and self-contained (no em-dashes, no unnecessary comparisons to other languages' binding frameworks). Keep `skills/bloodpact/` in sync when changing CLI flags or `bloodpact.Node` ops.
 
 ## License
 
