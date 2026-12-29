@@ -1,0 +1,172 @@
+namespace core
+
+priv fn ping() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    bloodpact.Js.string("pong from bloodpact core!")?
+}
+
+priv fn parse_manifest() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let src = bloodpact.Js.arg_str(0)?
+    let info = parse_manifest_str(src)
+    let obj = bloodpact.Js.object()?
+    bloodpact.Js.set(obj, "name", bloodpact.Js.string(info.name)?)?
+    bloodpact.Js.set(obj, "version", bloodpact.Js.string(info.version)?)?
+    bloodpact.Js.set(obj, "hasFfi", bloodpact.Js.boolean(info.has_ffi)?)?
+    obj
+}
+
+priv fn scan_exports() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let src = bloodpact.Js.arg_str(0)?
+    let names = scan_exports_str(src)
+    bloodpact.Js.string_array(names)?
+}
+
+priv fn generate_esm_wrapper() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let rel_path = bloodpact.Js.arg_str(0)?
+    let exports = bloodpact.Js.arg_str_vec(1)?
+    bloodpact.Js.string(generate_esm_wrapper_str(rel_path, exports))?
+}
+
+priv fn generate_dts() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let exports = bloodpact.Js.arg_str_vec(0)?
+    bloodpact.Js.string(generate_dts_str(exports))?
+}
+
+// --- Bridge type-exercise exports (used by integration tests) ---
+
+priv fn add_i64() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let a = bloodpact.Js.arg_i64(0)?
+    let b = bloodpact.Js.arg_i64(1)?
+    bloodpact.Js.int64(a + b)?
+}
+
+priv fn add_f64() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let a = bloodpact.Js.arg_f64(0)?
+    let b = bloodpact.Js.arg_f64(1)?
+    bloodpact.Js.number(a + b)?
+}
+
+priv fn negate_bool() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let v = bloodpact.Js.arg_bool(0)?
+    bloodpact.Js.boolean(!v)?
+}
+
+priv fn reverse_buffer() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let bytes = bloodpact.Js.arg_bytes(0)?
+    let n = bytes.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(bytes[n - 1 - i])
+    }
+    bloodpact.Js.buffer(out)?
+}
+
+priv fn fail_with_error() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let msg = bloodpact.Js.arg_str(0)?
+    fail bloodpact.Error.message(msg)
+}
+
+// --- M2: Stateful native handle (`std.hot` + `External`) & async libuv work ---
+
+@derive(Copy)
+priv struct Counter {
+    count: i64
+}
+
+priv fn counter_new() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let start = bloodpact.Js.arg_i64(0)?
+    let handle = std.hot.box_new(Counter { count: start })
+    bloodpact.Js.external(handle)?
+}
+
+priv fn counter_add() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let handle = bloodpact.Js.arg_external(0)?
+    let delta = bloodpact.Js.arg_i64(1)?
+    let next = std.hot.try_with_box_mut<Counter, i64>(handle) { mut c =>
+        c.count += delta
+        c.count
+    }
+    let .Some(val) = next else {
+        fail bloodpact.Error.message("Counter handle has been dropped")
+    }
+    bloodpact.Js.int64(val)?
+}
+
+priv fn counter_drop() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let handle = bloodpact.Js.arg_external(0)?
+    let dropped = std.hot.try_box_drop<Counter>(handle)
+    bloodpact.Js.boolean(dropped)?
+}
+
+priv fn sum_up_to(n: i64) -> i64 {
+    let acc: i64 = 0
+    let i: i64 = 1
+    while i <= n {
+        acc += i
+        i += 1
+    }
+    acc
+}
+
+priv fn async_sum() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let n = bloodpact.Js.arg_i64(0)?
+    bloodpact.Js.spawn_async_i64("bloodpact.asyncSum", 0, n)?
+}
+
+@c_fn("bloodpact_async_i64_exec")
+pub fn async_exec(_env: u64, data: u64) {
+    bloodpact.handle_async_i64(data) { op_id, n =>
+        match op_id {
+            0 => sum_up_to(n)
+            _ => 0
+        }
+    }
+}
+
+@c_fn("bloodpact_dispatch")
+pub fn dispatch(env: u64, info: u64) -> u64 {
+    provide { bloodpact.sys.Napi, bloodpact.Js.Live(env, info) } {
+        bloodpact.finish(env, try {
+            match bloodpact.dispatch_id(env, info)? {
+                0 => ping()?
+                1 => parse_manifest()?
+                2 => scan_exports()?
+                3 => generate_esm_wrapper()?
+                4 => generate_dts()?
+                5 => add_i64()?
+                6 => add_f64()?
+                7 => negate_bool()?
+                8 => reverse_buffer()?
+                9 => fail_with_error()?
+                10 => counter_new()?
+                11 => counter_add()?
+                12 => counter_drop()?
+                13 => async_sum()?
+                id => fail bloodpact.Error.message("Unknown export id: $id")
+            }
+        })
+    }
+}
+
+@export("napi_register_module_v1")
+pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
+    provide { bloodpact.sys.Napi } {
+        bloodpact.init(env, exports) { m =>
+            try {
+                m.export_fn("ping", 0)?
+                m.export_fn("parseManifest", 1)?
+                m.export_fn("scanExports", 2)?
+                m.export_fn("generateEsmWrapper", 3)?
+                m.export_fn("generateDts", 4)?
+                m.export_fn("addI64", 5)?
+                m.export_fn("addF64", 6)?
+                m.export_fn("negateBool", 7)?
+                m.export_fn("reverseBuffer", 8)?
+                m.export_fn("failWithError", 9)?
+                m.export_fn("counterNew", 10)?
+                m.export_fn("counterAdd", 11)?
+                m.export_fn("counterDrop", 12)?
+                m.export_fn("asyncSum", 13)?
+            }
+        }
+    }
+}

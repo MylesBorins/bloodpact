@@ -1,0 +1,54 @@
+namespace bloodpact
+
+/// Opaque handle to a JavaScript value (`napi_value`).
+@derive(Copy, Eq)
+pub struct Value {
+    pub raw: u64
+}
+
+/// Opaque handle to a JS Promise's deferred resolver (`napi_deferred`).
+@derive(Copy, Eq)
+pub struct Deferred {
+    pub raw: u64
+}
+
+/// Pair returned by `bloodpact.Js.promise()`.
+@derive(Copy, Eq)
+pub struct PromisePair {
+    pub deferred: Deferred
+    pub promise: Value
+}
+
+/// JavaScript runtime value kind (`napi_valuetype`).
+@derive(Copy, Eq)
+pub enum Kind {
+    Undefined
+    Null
+    Boolean
+    Number
+    String
+    Symbol
+    Object
+    Function
+    External
+    BigInt
+}
+
+/// Errors that cross the Blood -> JS boundary as thrown JS `Error` or `TypeError` exceptions.
+pub enum Error {
+    Message { text: str }
+    Type { text: str }
+    NapiStatus { status: i32, context: str }
+}
+
+pub fn Error.message(text: str) -> Error {
+    Error.Message { text: text.clone() }
+}
+
+pub fn Error.type_error(text: str) -> Error {
+    Error.Type { text: text.clone() }
+}
+
+pub fn Error.napi_status(status: i32, context: str) -> Error {
+    Error.NapiStatus { status: status, context: context.clone() }
+}

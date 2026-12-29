@@ -1,0 +1,168 @@
+namespace bloodpact.sys
+
+pub const NAPI_OK: i32 = 0
+
+pub const NAPI_UNDEFINED: i32 = 0
+pub const NAPI_NULL: i32 = 1
+pub const NAPI_BOOLEAN: i32 = 2
+pub const NAPI_NUMBER: i32 = 3
+pub const NAPI_STRING: i32 = 4
+pub const NAPI_SYMBOL: i32 = 5
+pub const NAPI_OBJECT: i32 = 6
+pub const NAPI_FUNCTION: i32 = 7
+pub const NAPI_EXTERNAL: i32 = 8
+pub const NAPI_BIGINT: i32 = 9
+
+/// Raw Node-API (N-API v8) C ABI bindings.
+/// All handles (`napi_env`, `napi_value`, `napi_callback_info`, `void*`) are 64-bit pointers represented as `u64`.
+pub extern service Napi {
+    // --- Dispatch trampoline & safe memory helper ---
+    fn dispatch_ptr() -> std.ffi.CFn<fn(u64, u64) -> u64> = "bloodpact_dispatch_ptr"
+    fn async_i64_exec_ptr() -> std.ffi.CFn<fn(u64, u64) -> ()> = "bloodpact_async_i64_exec_ptr"
+    fn async_i64_complete_ptr() -> std.ffi.CFn<fn(u64, i32, u64) -> ()> = "bloodpact_async_i64_complete_ptr"
+    fn memcpy_from_raw(@ptr mut dst: [u8], src_addr: u64, len: std.ffi.CSize) = "bloodpact_memcpy"
+
+    // --- Functions & callbacks ---
+    fn create_function(
+        env: u64,
+        @ptr name: [u8],
+        len: std.ffi.CSize,
+        cb: std.ffi.CFn<fn(u64, u64) -> u64>,
+        data: u64,
+        mut out: u64,
+    ) -> i32 = "napi_create_function"
+
+    fn get_cb_info_meta(
+        env: u64,
+        info: u64,
+        mut argc: u64,
+        @ptr argv: Option<[u64]>,
+        mut this_arg: u64,
+        mut data: u64,
+    ) -> i32 = "napi_get_cb_info"
+
+    fn get_cb_info_args(
+        env: u64,
+        info: u64,
+        mut argc: u64,
+        @ptr mut argv: [u64],
+        mut this_arg: u64,
+        mut data: u64,
+    ) -> i32 = "napi_get_cb_info"
+
+    // --- Types & singletons ---
+    fn typeof_val(env: u64, val: u64, mut out_type: i32) -> i32 = "napi_typeof"
+    fn get_undefined(env: u64, mut out: u64) -> i32 = "napi_get_undefined"
+    fn get_null(env: u64, mut out: u64) -> i32 = "napi_get_null"
+    fn get_boolean(env: u64, value: bool, mut out: u64) -> i32 = "napi_get_boolean"
+    fn get_value_bool(env: u64, val: u64, mut out: bool) -> i32 = "napi_get_value_bool"
+
+    // --- Numbers ---
+    fn create_int64(env: u64, value: i64, mut out: u64) -> i32 = "napi_create_int64"
+    fn get_value_int64(env: u64, val: u64, mut out: i64) -> i32 = "napi_get_value_int64"
+    fn create_double(env: u64, value: f64, mut out: u64) -> i32 = "napi_create_double"
+    fn get_value_double(env: u64, val: u64, mut out: f64) -> i32 = "napi_get_value_double"
+
+    // --- Strings (UTF-8) ---
+    fn create_string_utf8(
+        env: u64,
+        @ptr s: [u8],
+        len: std.ffi.CSize,
+        mut out: u64,
+    ) -> i32 = "napi_create_string_utf8"
+
+    fn get_value_string_utf8_len(
+        env: u64,
+        val: u64,
+        @ptr buf: Option<[u8]>,
+        bufsize: std.ffi.CSize,
+        mut result: u64,
+    ) -> i32 = "napi_get_value_string_utf8"
+
+    fn get_value_string_utf8_buf(
+        env: u64,
+        val: u64,
+        @ptr mut buf: [u8],
+        bufsize: std.ffi.CSize,
+        mut result: u64,
+    ) -> i32 = "napi_get_value_string_utf8"
+
+    // --- Objects ---
+    fn create_object(env: u64, mut out: u64) -> i32 = "napi_create_object"
+
+    fn set_property(env: u64, obj: u64, key: u64, value: u64) -> i32 = "napi_set_property"
+    fn get_property(env: u64, obj: u64, key: u64, mut out: u64) -> i32 = "napi_get_property"
+    fn has_property(env: u64, obj: u64, key: u64, mut out: bool) -> i32 = "napi_has_property"
+    fn get_property_names(env: u64, obj: u64, mut out: u64) -> i32 = "napi_get_property_names"
+
+    fn set_named_property(
+        env: u64,
+        obj: u64,
+        name: std.ffi.CStr,
+        value: u64,
+    ) -> i32 = "napi_set_named_property"
+
+    // --- Arrays ---
+    fn create_array_with_length(env: u64, len: std.ffi.CSize, mut out: u64) -> i32 = "napi_create_array_with_length"
+    fn is_array(env: u64, val: u64, mut out: bool) -> i32 = "napi_is_array"
+    fn get_array_length(env: u64, val: u64, mut out: u32) -> i32 = "napi_get_array_length"
+    fn get_element(env: u64, arr: u64, index: u32, mut out: u64) -> i32 = "napi_get_element"
+    fn set_element(env: u64, arr: u64, index: u32, val: u64) -> i32 = "napi_set_element"
+
+    // --- Buffers ---
+    fn create_buffer_copy(
+        env: u64,
+        len: std.ffi.CSize,
+        @ptr data: [u8],
+        mut result_data: u64,
+        mut out: u64,
+    ) -> i32 = "napi_create_buffer_copy"
+
+    fn is_buffer(env: u64, val: u64, mut out: bool) -> i32 = "napi_is_buffer"
+    fn get_buffer_info(env: u64, val: u64, mut data: u64, mut len: u64) -> i32 = "napi_get_buffer_info"
+
+    // --- Externals (opaque native handles) ---
+    fn create_external(
+        env: u64,
+        data: u64,
+        finalize_cb: Option<std.ffi.CFn<fn(u64, u64, u64) -> ()>>,
+        finalize_hint: u64,
+        mut out: u64,
+    ) -> i32 = "napi_create_external"
+
+    fn get_value_external(env: u64, val: u64, mut out_data: u64) -> i32 = "napi_get_value_external"
+
+    // --- Promises & libuv async work ---
+    fn create_promise(env: u64, mut deferred: u64, mut promise: u64) -> i32 = "napi_create_promise"
+    fn resolve_deferred(env: u64, deferred: u64, resolution: u64) -> i32 = "napi_resolve_deferred"
+    fn reject_deferred(env: u64, deferred: u64, rejection: u64) -> i32 = "napi_reject_deferred"
+    fn create_error(env: u64, code: u64, msg: u64, mut out: u64) -> i32 = "napi_create_error"
+
+    fn create_async_work(
+        env: u64,
+        async_resource: u64,
+        async_resource_name: u64,
+        execute: std.ffi.CFn<fn(u64, u64) -> ()>,
+        complete: std.ffi.CFn<fn(u64, i32, u64) -> ()>,
+        data: u64,
+        mut out_work: u64,
+    ) -> i32 = "napi_create_async_work"
+
+    fn queue_async_work(env: u64, work: u64) -> i32 = "napi_queue_async_work"
+    fn delete_async_work(env: u64, work: u64) -> i32 = "napi_delete_async_work"
+
+    // --- Errors ---
+    fn throw_error(
+        env: u64,
+        code: Option<std.ffi.CStr>,
+        msg: std.ffi.CStr,
+    ) -> i32 = "napi_throw_error"
+
+    fn throw_type_error(
+        env: u64,
+        code: Option<std.ffi.CStr>,
+        msg: std.ffi.CStr,
+    ) -> i32 = "napi_throw_type_error"
+
+    fn is_exception_pending(env: u64, mut out: bool) -> i32 = "napi_is_exception_pending"
+}

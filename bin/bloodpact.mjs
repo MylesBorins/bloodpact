@@ -1,0 +1,323 @@
+#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, platform } from "node:os";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const CLI_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+function findBloodBin() {
+  const envBin = process.env.BLOOD_BIN;
+  if (envBin && existsSync(envBin)) return envBin;
+  const homeBin = join(homedir(), ".blood", "bin", "blood");
+  if (existsSync(homeBin)) return homeBin;
+  return "blood";
+}
+
+function run(cmd, args, cwd) {
+  const res = spawnSync(cmd, args, { cwd, stdio: "inherit" });
+  if (res.error) {
+    throw new Error(`Failed to run '${cmd}': ${res.error.message}`);
+  }
+  if (res.status !== 0) {
+    process.exit(res.status ?? 1);
+  }
+}
+
+/**
+ * The single bootstrap build primitive: compiles a Blood package to a staticlib
+ * and links it into a native `.node` addon using the platform C linker.
+ */
+export function compileAddon({ cwd, pkgName, outPath, dev = false }) {
+  const blood = findBloodBin();
+  const buildDir = join(cwd, ".bloodpact");
+  mkdirSync(buildDir, { recursive: true });
+  mkdirSync(dirname(outPath), { recursive: true });
+
+  const archivePath = join(buildDir, `lib${pkgName}.a`);
+  const buildArgs = ["build", pkgName, "--emit", "staticlib", "-o", archivePath];
+  if (dev) buildArgs.push("--dev");
+  run(blood, buildArgs, cwd);
+
+  const cc = process.env.BLOOD_CC || "cc";
+  const os = platform();
+  let linkArgs;
+  if (os === "darwin") {
+    linkArgs = ["-shared", "-Wl,-undefined,dynamic_lookup", `-Wl,-force_load,${archivePath}`, "-o", outPath];
+  } else if (os === "linux") {
+    linkArgs = ["-shared", "-Wl,--whole-archive", archivePath, "-Wl,--no-whole-archive", "-o", outPath];
+  } else {
+    throw new Error(`Unsupported platform '${os}' (macOS and Linux are supported in v0.1)`);
+  }
+  run(cc, linkArgs, cwd);
+  return outPath;
+}
+
+function newestMtimeMs(dir) {
+  let max = 0;
+  if (!existsSync(dir)) return 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      max = Math.max(max, newestMtimeMs(full));
+    } else if (entry.name.endsWith(".blood") || entry.name.endsWith(".c")) {
+      max = Math.max(max, statSync(full).mtimeMs);
+    }
+  }
+  return max;
+}
+
+/**
+ * Self-bootstraps `core.node` on first run (or when Blood sources change)
+ * and loads it via native Node ESM addon import.
+ */
+async function loadCore() {
+  const coreNode = join(CLI_ROOT, ".bloodpact", "core.node");
+  const srcMtime = Math.max(
+    newestMtimeMs(join(CLI_ROOT, "pkg", "bloodpact")),
+    newestMtimeMs(join(CLI_ROOT, "pkg", "core")),
+  );
+  const needsBuild = !existsSync(coreNode) || statSync(coreNode).mtimeMs < srcMtime;
+  if (needsBuild) {
+    console.error("[bloodpact] bootstrapping self-hosted core.node...");
+    compileAddon({ cwd: CLI_ROOT, pkgName: "core", outPath: coreNode, dev: false });
+  }
+  const mod = await import(pathToFileURL(coreNode).href);
+  return mod.default;
+}
+
+function parseFlags(argv) {
+  const flags = { dev: false, esm: false, pkg: null, out: null, name: null, local: null, positional: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--dev") flags.dev = true;
+    else if (arg === "--release") flags.dev = false;
+    else if (arg === "--esm") flags.esm = true;
+    else if (arg === "--pkg" && argv[i + 1]) flags.pkg = argv[++i];
+    else if (arg === "--out" && argv[i + 1]) flags.out = argv[++i];
+    else if (arg === "--name" && argv[i + 1]) flags.name = argv[++i];
+    else if (arg === "--local" && argv[i + 1]) flags.local = argv[++i];
+    else if (!arg.startsWith("-")) flags.positional.push(arg);
+  }
+  return flags;
+}
+
+async function cmdNew(argv) {
+  const flags = parseFlags(argv);
+  const targetArg = flags.positional[0];
+  if (!targetArg) {
+    throw new Error("Usage: bloodpact new <dir> [--name <pkg>] [--local <path-to-bloodpact>]");
+  }
+  const targetDir = resolve(process.cwd(), targetArg);
+  if (existsSync(targetDir) && readdirSync(targetDir).length > 0) {
+    throw new Error(`Target directory '${targetArg}' already exists and is not empty`);
+  }
+  const rawName = flags.name ?? basename(targetDir);
+  const pkgName = rawName.replace(/[^a-zA-Z0-9_]/g, "_").replace(/^[^a-zA-Z_]/, "_$&");
+
+  let depLine;
+  if (flags.local) {
+    const vendorDest = join(targetDir, "vendor", "bloodpact");
+    mkdirSync(join(targetDir, "vendor"), { recursive: true });
+    cpSync(resolve(flags.local), vendorDest, { recursive: true });
+    writeFileSync(
+      join(targetDir, "workspace.blood"),
+      `Workspace {\n    members: [".", "vendor/bloodpact"]\n}\n`,
+    );
+    depLine = `Dep { name: "bloodpact", source: .Path { path: "vendor/bloodpact" }, allow_ffi: true }`;
+  } else {
+    depLine = `Dep { name: "bloodpact", source: .Git { url: "https://github.com/MylesBorins/bloodpact.git", tag: "v0.1.0", path: "pkg/bloodpact" }, allow_ffi: true }`;
+  }
+
+  mkdirSync(join(targetDir, "test"), { recursive: true });
+
+  writeFileSync(
+    join(targetDir, "package.blood"),
+    `Package {
+    name: "${pkgName}"
+    version: "0.1.0"
+    deps: [
+        ${depLine}
+    ]
+    ffi: Ffi {
+        symbols: ["napi_*", "bloodpact_*"]
+    }
+}
+`,
+  );
+
+  writeFileSync(
+    join(targetDir, "lib.blood"),
+    `namespace ${pkgName}
+
+priv fn format_greeting(name: str) -> str {
+    "Hello from Blood, $name!"
+}
+
+priv fn greet() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let name = bloodpact.Js.arg_str(0)?
+    bloodpact.Js.string(format_greeting(name))?
+}
+
+priv fn add() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let a = bloodpact.Js.arg_i64(0)?
+    let b = bloodpact.Js.arg_i64(1)?
+    bloodpact.Js.int64(a + b)?
+}
+
+@c_fn("bloodpact_dispatch")
+pub fn dispatch(env: u64, info: u64) -> u64 {
+    provide { bloodpact.sys.Napi, bloodpact.Js.Live(env, info) } {
+        bloodpact.finish(env, try {
+            match bloodpact.dispatch_id(env, info)? {
+                0 => greet()?
+                1 => add()?
+                id => fail bloodpact.Error.message("Unknown export id: $id")
+            }
+        })
+    }
+}
+
+@export("napi_register_module_v1")
+pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
+    provide { bloodpact.sys.Napi } {
+        bloodpact.init(env, exports) { m =>
+            try {
+                m.export_fn("greet", 0)?
+                m.export_fn("add", 1)?
+            }
+        }
+    }
+}
+
+test "formats greeting" {
+    assert format_greeting("world") == "Hello from Blood, world!"
+}
+`,
+  );
+
+  writeFileSync(
+    join(targetDir, "package.json"),
+    `${JSON.stringify(
+      {
+        name: rawName,
+        version: "0.1.0",
+        type: "module",
+        main: "./index.mjs",
+        types: "./index.d.ts",
+        scripts: {
+          build: "bloodpact build --esm",
+          check: "bloodpact check",
+          test: "bloodpact test",
+          clean: "bloodpact clean",
+        },
+        devDependencies: {
+          bloodpact: "^0.1.0",
+        },
+      },
+      null,
+      2,
+    )}\n`,
+  );
+
+  writeFileSync(
+    join(targetDir, "test", "index.test.mjs"),
+    `import assert from "node:assert/strict";
+import { it } from "node:test";
+import { greet, add } from "../index.mjs";
+
+it("greets from Blood", () => {
+  assert.equal(greet("Node"), "Hello from Blood, Node!");
+});
+
+it("adds integers in Blood", () => {
+  assert.equal(add(20, 22), 42);
+});
+`,
+  );
+
+  writeFileSync(join(targetDir, ".gitignore"), ".bloodpact/\n*.node\n*.a\nindex.mjs\nindex.d.ts\nnode_modules/\n");
+
+  console.log(`ok: created bloodpact addon '${pkgName}' in ${targetArg}`);
+  console.log(`\nNext steps:\n  cd ${targetArg}\n  bloodpact build --esm\n  bloodpact test`);
+}
+
+async function cmdBuild(argv) {
+  const cwd = process.cwd();
+  const flags = parseFlags(argv);
+  const core = await loadCore();
+
+  let pkgName = flags.pkg;
+  if (!pkgName) {
+    const manifestPath = join(cwd, "package.blood");
+    if (!existsSync(manifestPath)) {
+      throw new Error("No package.blood found in current directory (pass --pkg <name> in a workspace)");
+    }
+    const manifest = core.parseManifest(readFileSync(manifestPath, "utf8"));
+    if (!manifest.name) {
+      throw new Error("Could not find package name in package.blood");
+    }
+    pkgName = manifest.name;
+  }
+
+  const outPath = resolve(cwd, flags.out ?? `./${pkgName}.node`);
+  compileAddon({ cwd, pkgName, outPath, dev: flags.dev });
+  console.log(`ok: built ${relative(cwd, outPath) || outPath}`);
+
+  if (flags.esm) {
+    const libCandidates = [
+      join(cwd, "lib.blood"),
+      join(cwd, "src", "lib.blood"),
+      join(cwd, "pkg", pkgName, "lib.blood"),
+    ];
+    const libPath = libCandidates.find((p) => existsSync(p));
+    if (libPath) {
+      const exports = core.scanExports(readFileSync(libPath, "utf8"));
+      const outDir = dirname(outPath);
+      const relAddon = `./${relative(outDir, outPath)}`;
+      writeFileSync(join(outDir, "index.mjs"), core.generateEsmWrapper(relAddon, exports));
+      writeFileSync(join(outDir, "index.d.ts"), core.generateDts(exports));
+      console.log(`ok: generated index.mjs and index.d.ts (${exports.length} exports)`);
+    }
+  }
+}
+
+async function cmdCheck() {
+  run(findBloodBin(), ["check"], process.cwd());
+}
+
+async function cmdTest() {
+  const cwd = process.cwd();
+  // Pure Blood unit tests run on Blood's VM engine since N-API symbols only exist inside Node.
+  run(findBloodBin(), ["test", "--engine", "vm"], cwd);
+  await loadCore();
+  if (existsSync(join(cwd, "test"))) {
+    run(process.execPath, ["--test"], cwd);
+  }
+}
+
+async function cmdClean() {
+  const cwd = process.cwd();
+  const buildDir = join(cwd, ".bloodpact");
+  if (existsSync(buildDir)) {
+    rmSync(buildDir, { recursive: true, force: true });
+    console.log("ok: removed .bloodpact/");
+  }
+}
+
+const [cmd, ...rest] = process.argv.slice(2);
+try {
+  if (cmd === "new") await cmdNew(rest);
+  else if (cmd === "build") await cmdBuild(rest);
+  else if (cmd === "check") await cmdCheck();
+  else if (cmd === "test") await cmdTest();
+  else if (cmd === "clean") await cmdClean();
+  else {
+    console.log("Usage: bloodpact <new|build|check|test|clean> [options]");
+    process.exit(cmd ? 1 : 0);
+  }
+} catch (err) {
+  console.error(`bloodpact error: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}

@@ -1,0 +1,444 @@
+namespace bloodpact
+
+priv fn check_status(status: i32, context: str) fails { Error } {
+    if status != bloodpact.sys.NAPI_OK {
+        fail Error.napi_status(status, context)
+    }
+}
+
+/// First-class Blood service representing the active JavaScript runtime context.
+/// Handlers declare `needs { bloodpact.Js } fails { bloodpact.Error }` — no manual
+/// context threading, no raw FFI types, and swappable with a test layer in `blood test`.
+pub service Js {
+    // Arguments
+    fn argc() -> u64 fails { Error }
+    fn args() -> Vec<Value> fails { Error }
+    fn arg(idx: u64) -> Value fails { Error }
+    fn arg_opt(idx: u64) -> Option<Value> fails { Error }
+    fn arg_str(idx: u64) -> str fails { Error }
+    fn arg_i64(idx: u64) -> i64 fails { Error }
+    fn arg_f64(idx: u64) -> f64 fails { Error }
+    fn arg_bool(idx: u64) -> bool fails { Error }
+    fn arg_str_vec(idx: u64) -> Vec<str> fails { Error }
+    fn arg_bytes(idx: u64) -> Vec<u8> fails { Error }
+
+    // Type inspection & primitives
+    fn type_of(val: Value) -> Kind fails { Error }
+    fn undefined() -> Value fails { Error }
+    fn null() -> Value fails { Error }
+    fn boolean(value: bool) -> Value fails { Error }
+    fn int64(value: i64) -> Value fails { Error }
+    fn number(value: f64) -> Value fails { Error }
+    fn string(s: str) -> Value fails { Error }
+
+    // Extractors
+    fn as_bool(val: Value) -> bool fails { Error }
+    fn as_i64(val: Value) -> i64 fails { Error }
+    fn as_f64(val: Value) -> f64 fails { Error }
+    fn as_str(val: Value) -> str fails { Error }
+    fn as_bytes(val: Value) -> Vec<u8> fails { Error }
+
+    // Objects
+    fn object() -> Value fails { Error }
+    fn set(obj: Value, key: str, val: Value) fails { Error }
+    fn get(obj: Value, key: str) -> Value fails { Error }
+    fn has(obj: Value, key: str) -> bool fails { Error }
+
+    // Arrays
+    fn array(len: u64) -> Value fails { Error }
+    fn is_array(val: Value) -> bool fails { Error }
+    fn array_len(arr: Value) -> u64 fails { Error }
+    fn array_get(arr: Value, idx: u64) -> Value fails { Error }
+    fn array_set(arr: Value, idx: u64, val: Value) fails { Error }
+    fn string_array(items: Vec<str>) -> Value fails { Error }
+
+    // Buffers
+    fn is_buffer(val: Value) -> bool fails { Error }
+    fn buffer(bytes: [u8]) -> Value fails { Error }
+
+    // Externals (opaque native handles backed by `std.hot`)
+    fn external(handle: u64) -> Value fails { Error }
+    fn as_external(val: Value) -> u64 fails { Error }
+    fn arg_external(idx: u64) -> u64 fails { Error }
+
+    // Promises & libuv async threadpool work
+    fn promise() -> PromisePair fails { Error }
+    fn resolve_deferred(deferred: Deferred, val: Value) fails { Error }
+    fn reject_deferred(deferred: Deferred, message: str) fails { Error }
+    fn spawn_async_i64(label: str, op_id: u64, input: i64) -> Value fails { Error }
+}
+
+priv fn raw_argc(env: u64, info: u64) -> u64 needs { bloodpact.sys.Napi } fails { Error } {
+    let count: u64 = 0
+    let this_arg: u64 = 0
+    let data: u64 = 0
+    let st = bloodpact.sys.Napi.get_cb_info_meta(env, info, mut count, .None, mut this_arg, mut data)
+    check_status(st, "napi_get_cb_info")?
+    count
+}
+
+priv fn raw_args(env: u64, info: u64) -> Vec<Value> needs { bloodpact.sys.Napi } fails { Error } {
+    let count = raw_argc(env, info)?
+    if count == 0 {
+        return []
+    }
+    let raw = Vec.filled(count, 0u64)
+    let argc = count
+    let this_arg: u64 = 0
+    let data: u64 = 0
+    let st = bloodpact.sys.Napi.get_cb_info_args(env, info, mut argc, mut raw, mut this_arg, mut data)
+    check_status(st, "napi_get_cb_info")?
+    let out: Vec<Value> = Vec.with_capacity(argc)
+    for i in 0..argc {
+        out.push(Value { raw: raw[i] })
+    }
+    out
+}
+
+priv fn raw_arg(env: u64, info: u64, idx: u64) -> Value needs { bloodpact.sys.Napi } fails { Error } {
+    let all = raw_args(env, info)?
+    if idx >= all.len() {
+        fail Error.type_error("Expected at least ${idx + 1} argument(s), got ${all.len()}")
+    }
+    all[idx]
+}
+
+priv fn raw_type_of(env: u64, val: Value) -> Kind needs { bloodpact.sys.Napi } fails { Error } {
+    let ty: i32 = 0
+    check_status(bloodpact.sys.Napi.typeof_val(env, val.raw, mut ty), "napi_typeof")?
+    match ty {
+        0 => .Undefined
+        1 => .Null
+        2 => .Boolean
+        3 => .Number
+        4 => .String
+        5 => .Symbol
+        6 => .Object
+        7 => .Function
+        8 => .External
+        9 => .BigInt
+        _ => .Undefined
+    }
+}
+
+priv fn raw_string(env: u64, s: str) -> Value needs { bloodpact.sys.Napi } fails { Error } {
+    let bytes = std.bytes.of_str(s)
+    let out: u64 = 0
+    let st = bloodpact.sys.Napi.create_string_utf8(env, bytes, std.ffi.CSize.from_u64(bytes.len()), mut out)
+    check_status(st, "napi_create_string_utf8")?
+    Value { raw: out }
+}
+
+priv fn raw_as_str(env: u64, val: Value) -> str needs { bloodpact.sys.Napi } fails { Error } {
+    if !(raw_type_of(env, val)? is .String) {
+        fail Error.type_error("Expected string")
+    }
+    let byte_len: u64 = 0
+    let st1 = bloodpact.sys.Napi.get_value_string_utf8_len(
+        env, val.raw, .None, std.ffi.CSize.from_u64(0), mut byte_len,
+    )
+    check_status(st1, "napi_get_value_string_utf8(len)")?
+    if byte_len == 0 {
+        return ""
+    }
+    let buf = Vec.filled(byte_len + 1, 0u8)
+    let written: u64 = 0
+    let st2 = bloodpact.sys.Napi.get_value_string_utf8_buf(
+        env, val.raw, mut buf, std.ffi.CSize.from_u64(byte_len + 1), mut written,
+    )
+    check_status(st2, "napi_get_value_string_utf8(buf)")?
+    let sliced = buf.slice(0, written)
+    std.text.from_utf8(sliced) catch {
+        std.Malformed { .. } => fail Error.message("Invalid UTF-8 string from JS")
+    }
+}
+
+priv fn raw_as_bool(env: u64, val: Value) -> bool needs { bloodpact.sys.Napi } fails { Error } {
+    if !(raw_type_of(env, val)? is .Boolean) {
+        fail Error.type_error("Expected boolean")
+    }
+    let out = false
+    check_status(bloodpact.sys.Napi.get_value_bool(env, val.raw, mut out), "napi_get_value_bool")?
+    out
+}
+
+priv fn raw_as_i64(env: u64, val: Value) -> i64 needs { bloodpact.sys.Napi } fails { Error } {
+    if !(raw_type_of(env, val)? is .Number) {
+        fail Error.type_error("Expected number")
+    }
+    let out: i64 = 0
+    check_status(bloodpact.sys.Napi.get_value_int64(env, val.raw, mut out), "napi_get_value_int64")?
+    out
+}
+
+priv fn raw_as_f64(env: u64, val: Value) -> f64 needs { bloodpact.sys.Napi } fails { Error } {
+    if !(raw_type_of(env, val)? is .Number) {
+        fail Error.type_error("Expected number")
+    }
+    let out: f64 = 0.0
+    check_status(bloodpact.sys.Napi.get_value_double(env, val.raw, mut out), "napi_get_value_double")?
+    out
+}
+
+priv fn raw_as_bytes(env: u64, val: Value) -> Vec<u8> needs { bloodpact.sys.Napi } fails { Error } {
+    let ok = false
+    check_status(bloodpact.sys.Napi.is_buffer(env, val.raw, mut ok), "napi_is_buffer")?
+    if !ok {
+        fail Error.type_error("Expected Buffer")
+    }
+    let data_addr: u64 = 0
+    let len: u64 = 0
+    check_status(bloodpact.sys.Napi.get_buffer_info(env, val.raw, mut data_addr, mut len), "napi_get_buffer_info")?
+    if len == 0 {
+        return []
+    }
+    let out = Vec.filled(len, 0u8)
+    bloodpact.sys.Napi.memcpy_from_raw(mut out, data_addr, std.ffi.CSize.from_u64(len))
+    out
+}
+
+priv fn raw_array_len(env: u64, arr: Value) -> u64 needs { bloodpact.sys.Napi } fails { Error } {
+    let ok = false
+    check_status(bloodpact.sys.Napi.is_array(env, arr.raw, mut ok), "napi_is_array")?
+    if !ok {
+        fail Error.type_error("Expected array")
+    }
+    let out: u32 = 0
+    check_status(bloodpact.sys.Napi.get_array_length(env, arr.raw, mut out), "napi_get_array_length")?
+    out.to_u64()
+}
+
+/// Live Node-API implementation of `bloodpact.Js`.
+pub layer Js.Live(env: u64, info: u64): Js needs { bloodpact.sys.Napi } {
+    fn argc() -> u64 fails { Error } { raw_argc(env, info)? }
+    fn args() -> Vec<Value> fails { Error } { raw_args(env, info)? }
+    fn arg(idx: u64) -> Value fails { Error } { raw_arg(env, info, idx)? }
+
+    fn arg_opt(idx: u64) -> Option<Value> fails { Error } {
+        let all = raw_args(env, info)?
+        if idx >= all.len() {
+            return .None
+        }
+        let val = all[idx]
+        if raw_type_of(env, val)? is .Undefined {
+            return .None
+        }
+        .Some(val)
+    }
+
+    fn arg_str(idx: u64) -> str fails { Error } { raw_as_str(env, raw_arg(env, info, idx)?)? }
+    fn arg_i64(idx: u64) -> i64 fails { Error } { raw_as_i64(env, raw_arg(env, info, idx)?)? }
+    fn arg_f64(idx: u64) -> f64 fails { Error } { raw_as_f64(env, raw_arg(env, info, idx)?)? }
+    fn arg_bool(idx: u64) -> bool fails { Error } { raw_as_bool(env, raw_arg(env, info, idx)?)? }
+    fn arg_bytes(idx: u64) -> Vec<u8> fails { Error } { raw_as_bytes(env, raw_arg(env, info, idx)?)? }
+
+    fn arg_str_vec(idx: u64) -> Vec<str> fails { Error } {
+        let arr = raw_arg(env, info, idx)?
+        let n = raw_array_len(env, arr)?
+        let out: Vec<str> = Vec.with_capacity(n)
+        for i in 0..n {
+            let elem: u64 = 0
+            check_status(bloodpact.sys.Napi.get_element(env, arr.raw, i.to_u32(), mut elem), "napi_get_element")?
+            out.push(raw_as_str(env, Value { raw: elem })?)
+        }
+        out
+    }
+
+    fn type_of(val: Value) -> Kind fails { Error } { raw_type_of(env, val)? }
+
+    fn undefined() -> Value fails { Error } {
+        let out: u64 = 0
+        check_status(bloodpact.sys.Napi.get_undefined(env, mut out), "napi_get_undefined")?
+        Value { raw: out }
+    }
+
+    fn null() -> Value fails { Error } {
+        let out: u64 = 0
+        check_status(bloodpact.sys.Napi.get_null(env, mut out), "napi_get_null")?
+        Value { raw: out }
+    }
+
+    fn boolean(value: bool) -> Value fails { Error } {
+        let out: u64 = 0
+        check_status(bloodpact.sys.Napi.get_boolean(env, value, mut out), "napi_get_boolean")?
+        Value { raw: out }
+    }
+
+    fn int64(value: i64) -> Value fails { Error } {
+        let out: u64 = 0
+        check_status(bloodpact.sys.Napi.create_int64(env, value, mut out), "napi_create_int64")?
+        Value { raw: out }
+    }
+
+    fn number(value: f64) -> Value fails { Error } {
+        let out: u64 = 0
+        check_status(bloodpact.sys.Napi.create_double(env, value, mut out), "napi_create_double")?
+        Value { raw: out }
+    }
+
+    fn string(s: str) -> Value fails { Error } { raw_string(env, s)? }
+
+    fn as_bool(val: Value) -> bool fails { Error } { raw_as_bool(env, val)? }
+    fn as_i64(val: Value) -> i64 fails { Error } { raw_as_i64(env, val)? }
+    fn as_f64(val: Value) -> f64 fails { Error } { raw_as_f64(env, val)? }
+    fn as_str(val: Value) -> str fails { Error } { raw_as_str(env, val)? }
+    fn as_bytes(val: Value) -> Vec<u8> fails { Error } { raw_as_bytes(env, val)? }
+
+    fn object() -> Value fails { Error } {
+        let out: u64 = 0
+        check_status(bloodpact.sys.Napi.create_object(env, mut out), "napi_create_object")?
+        Value { raw: out }
+    }
+
+    fn set(obj: Value, key: str, val: Value) fails { Error } {
+        let k = raw_string(env, key)?
+        check_status(bloodpact.sys.Napi.set_property(env, obj.raw, k.raw, val.raw), "napi_set_property")?
+    }
+
+    fn get(obj: Value, key: str) -> Value fails { Error } {
+        let k = raw_string(env, key)?
+        let out: u64 = 0
+        check_status(bloodpact.sys.Napi.get_property(env, obj.raw, k.raw, mut out), "napi_get_property")?
+        Value { raw: out }
+    }
+
+    fn has(obj: Value, key: str) -> bool fails { Error } {
+        let k = raw_string(env, key)?
+        let out = false
+        check_status(bloodpact.sys.Napi.has_property(env, obj.raw, k.raw, mut out), "napi_has_property")?
+        out
+    }
+
+    fn array(len: u64) -> Value fails { Error } {
+        let out: u64 = 0
+        let st = bloodpact.sys.Napi.create_array_with_length(env, std.ffi.CSize.from_u64(len), mut out)
+        check_status(st, "napi_create_array_with_length")?
+        Value { raw: out }
+    }
+
+    fn is_array(val: Value) -> bool fails { Error } {
+        let out = false
+        check_status(bloodpact.sys.Napi.is_array(env, val.raw, mut out), "napi_is_array")?
+        out
+    }
+
+    fn array_len(arr: Value) -> u64 fails { Error } { raw_array_len(env, arr)? }
+
+    fn array_get(arr: Value, idx: u64) -> Value fails { Error } {
+        let out: u64 = 0
+        check_status(bloodpact.sys.Napi.get_element(env, arr.raw, idx.to_u32(), mut out), "napi_get_element")?
+        Value { raw: out }
+    }
+
+    fn array_set(arr: Value, idx: u64, val: Value) fails { Error } {
+        check_status(bloodpact.sys.Napi.set_element(env, arr.raw, idx.to_u32(), val.raw), "napi_set_element")?
+    }
+
+    fn string_array(items: Vec<str>) -> Value fails { Error } {
+        let out: u64 = 0
+        let st = bloodpact.sys.Napi.create_array_with_length(env, std.ffi.CSize.from_u64(items.len()), mut out)
+        check_status(st, "napi_create_array_with_length")?
+        for i in 0..items.len() {
+            let s = raw_string(env, items[i])?
+            check_status(bloodpact.sys.Napi.set_element(env, out, i.to_u32(), s.raw), "napi_set_element")?
+        }
+        Value { raw: out }
+    }
+
+    fn is_buffer(val: Value) -> bool fails { Error } {
+        let out = false
+        check_status(bloodpact.sys.Napi.is_buffer(env, val.raw, mut out), "napi_is_buffer")?
+        out
+    }
+
+    fn buffer(bytes: [u8]) -> Value fails { Error } {
+        let result_data: u64 = 0
+        let out: u64 = 0
+        let st = bloodpact.sys.Napi.create_buffer_copy(
+            env, std.ffi.CSize.from_u64(bytes.len()), bytes, mut result_data, mut out,
+        )
+        check_status(st, "napi_create_buffer_copy")?
+        Value { raw: out }
+    }
+
+    fn external(handle: u64) -> Value fails { Error } {
+        let out: u64 = 0
+        let st = bloodpact.sys.Napi.create_external(env, handle, .None, 0, mut out)
+        check_status(st, "napi_create_external")?
+        Value { raw: out }
+    }
+
+    fn as_external(val: Value) -> u64 fails { Error } {
+        if !(raw_type_of(env, val)? is .External) {
+            fail Error.type_error("Expected External handle")
+        }
+        let data: u64 = 0
+        check_status(bloodpact.sys.Napi.get_value_external(env, val.raw, mut data), "napi_get_value_external")?
+        data
+    }
+
+    fn arg_external(idx: u64) -> u64 fails { Error } {
+        let val = raw_arg(env, info, idx)?
+        if !(raw_type_of(env, val)? is .External) {
+            fail Error.type_error("Expected External handle")
+        }
+        let data: u64 = 0
+        check_status(bloodpact.sys.Napi.get_value_external(env, val.raw, mut data), "napi_get_value_external")?
+        data
+    }
+
+    fn promise() -> PromisePair fails { Error } {
+        let deferred: u64 = 0
+        let promise: u64 = 0
+        check_status(bloodpact.sys.Napi.create_promise(env, mut deferred, mut promise), "napi_create_promise")?
+        PromisePair {
+            deferred: Deferred { raw: deferred },
+            promise: Value { raw: promise },
+        }
+    }
+
+    fn resolve_deferred(deferred: Deferred, val: Value) fails { Error } {
+        check_status(bloodpact.sys.Napi.resolve_deferred(env, deferred.raw, val.raw), "napi_resolve_deferred")?
+    }
+
+    fn reject_deferred(deferred: Deferred, message: str) fails { Error } {
+        let msg_val = raw_string(env, message)?
+        let err_val: u64 = 0
+        check_status(bloodpact.sys.Napi.create_error(env, 0, msg_val.raw, mut err_val), "napi_create_error")?
+        check_status(bloodpact.sys.Napi.reject_deferred(env, deferred.raw, err_val), "napi_reject_deferred")?
+    }
+
+    fn spawn_async_i64(label: str, op_id: u64, input: i64) -> Value fails { Error } {
+        let deferred: u64 = 0
+        let promise: u64 = 0
+        check_status(bloodpact.sys.Napi.create_promise(env, mut deferred, mut promise), "napi_create_promise")?
+        let job_id = std.hot.box_new_shared(AsyncI64Job {
+            deferred: deferred,
+            work: 0,
+            op_id: op_id,
+            input: input,
+            output: 0,
+        })
+        let name_val = raw_string(env, label)?
+        let work: u64 = 0
+        let exec_cb = bloodpact.sys.Napi.async_i64_exec_ptr()
+        let complete_cb = bloodpact.sys.Napi.async_i64_complete_ptr()
+        let st1 = bloodpact.sys.Napi.create_async_work(
+            env, 0, name_val.raw, exec_cb, complete_cb, job_id, mut work,
+        )
+        if st1 != bloodpact.sys.NAPI_OK {
+            std.hot.box_drop<AsyncI64Job>(job_id)
+            fail Error.napi_status(st1, "napi_create_async_work")
+        }
+        let _ = std.hot.try_with_box_mut<AsyncI64Job, ()>(job_id) { mut job =>
+            job.work = work
+        }
+        let st2 = bloodpact.sys.Napi.queue_async_work(env, work)
+        if st2 != bloodpact.sys.NAPI_OK {
+            let _ = bloodpact.sys.Napi.delete_async_work(env, work)
+            std.hot.box_drop<AsyncI64Job>(job_id)
+            fail Error.napi_status(st2, "napi_queue_async_work")
+        }
+        Value { raw: promise }
+    }
+}

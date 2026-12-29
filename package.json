@@ -1,0 +1,42 @@
+{
+  "name": "bloodpact",
+  "version": "0.1.0",
+  "description": "Idiomatic Node-API (N-API) bindings and CLI for writing native Node.js extensions in Blood",
+  "type": "module",
+  "bin": {
+    "bloodpact": "./bin/bloodpact.mjs"
+  },
+  "files": [
+    "bin",
+    "pkg",
+    "workspace.blood",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "blood",
+    "blood-lang",
+    "napi",
+    "node-api",
+    "native-addon",
+    "ffi"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MylesBorins/bloodpact.git"
+  },
+  "homepage": "https://github.com/MylesBorins/bloodpact#readme",
+  "bugs": {
+    "url": "https://github.com/MylesBorins/bloodpact/issues"
+  },
+  "scripts": {
+    "build": "node ./bin/bloodpact.mjs build --pkg core --out ./.bloodpact/core.node",
+    "check": "node ./bin/bloodpact.mjs check",
+    "test": "node ./bin/bloodpact.mjs test",
+    "clean": "node ./bin/bloodpact.mjs clean"
+  },
+  "license": "Apache-2.0"
+}

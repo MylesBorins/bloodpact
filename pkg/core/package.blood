@@ -1,0 +1,10 @@
+Package {
+    name: "core"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bloodpact", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["napi_*", "bloodpact_*"]
+    }
+}
