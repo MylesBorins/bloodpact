@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -87,17 +87,49 @@ async function loadCore() {
   return mod.default;
 }
 
+const DEFAULT_TARGETS = ["darwin-arm64", "linux-x64-gnu", "linux-arm64-gnu"];
+
+function currentTriple() {
+  const { platform: os, arch } = process;
+  if (os === "darwin" && arch === "arm64") return "darwin-arm64";
+  if (os === "linux" && (arch === "x64" || arch === "arm64")) {
+    const glibc = process.report?.getReport?.()?.header?.glibcVersionRuntime;
+    if (glibc) return `linux-${arch}-gnu`;
+  }
+  throw new Error(`Unsupported host target '${os}-${arch}' (supported: ${DEFAULT_TARGETS.join(", ")})`);
+}
+
+function readPackageJson(cwd) {
+  const p = join(cwd, "package.json");
+  if (!existsSync(p)) return null;
+  return JSON.parse(readFileSync(p, "utf8"));
+}
+
 function parseFlags(argv) {
-  const flags = { dev: false, esm: false, pkg: null, out: null, name: null, local: null, positional: [] };
+  const flags = {
+    dev: false,
+    esm: false,
+    targetName: false,
+    ciOnly: false,
+    pkg: null,
+    out: null,
+    name: null,
+    local: null,
+    artifacts: null,
+    positional: [],
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--dev") flags.dev = true;
     else if (arg === "--release") flags.dev = false;
     else if (arg === "--esm") flags.esm = true;
+    else if (arg === "--target-name") flags.targetName = true;
+    else if (arg === "--ci-only") flags.ciOnly = true;
     else if (arg === "--pkg" && argv[i + 1]) flags.pkg = argv[++i];
     else if (arg === "--out" && argv[i + 1]) flags.out = argv[++i];
     else if (arg === "--name" && argv[i + 1]) flags.name = argv[++i];
     else if (arg === "--local" && argv[i + 1]) flags.local = argv[++i];
+    else if (arg === "--artifacts" && argv[i + 1]) flags.artifacts = argv[++i];
     else if (!arg.startsWith("-")) flags.positional.push(arg);
   }
   return flags;
@@ -261,7 +293,11 @@ async function cmdBuild(argv) {
     pkgName = manifest.name;
   }
 
-  const outPath = resolve(cwd, flags.out ?? `./${pkgName}.node`);
+  const pkgJson = readPackageJson(cwd);
+  const bpCfg = pkgJson?.bloodpact ?? {};
+  const binaryName = bpCfg.binaryName ?? pkgName;
+  const defaultOut = flags.targetName ? `./${binaryName}.${currentTriple()}.node` : `./${binaryName}.node`;
+  const outPath = resolve(cwd, flags.out ?? defaultOut);
   compileAddon({ cwd, pkgName, outPath, dev: flags.dev });
   console.log(`ok: built ${relative(cwd, outPath) || outPath}`);
 
@@ -275,11 +311,98 @@ async function cmdBuild(argv) {
     if (libPath) {
       const exports = core.scanExports(readFileSync(libPath, "utf8"));
       const outDir = dirname(outPath);
-      const relAddon = `./${relative(outDir, outPath)}`;
-      writeFileSync(join(outDir, "index.mjs"), core.generateEsmWrapper(relAddon, exports));
+      const usePlatformLoader = Boolean(flags.targetName || bpCfg.packagePrefix || bpCfg.targets);
+      if (usePlatformLoader) {
+        const pkgPrefix = bpCfg.packagePrefix ?? pkgJson?.name ?? binaryName;
+        writeFileSync(join(outDir, "index.mjs"), core.generatePlatformLoader(binaryName, pkgPrefix, exports));
+      } else {
+        const relAddon = `./${relative(outDir, outPath)}`;
+        writeFileSync(join(outDir, "index.mjs"), core.generateEsmWrapper(relAddon, exports));
+      }
       writeFileSync(join(outDir, "index.d.ts"), core.generateDts(exports));
       console.log(`ok: generated index.mjs and index.d.ts (${exports.length} exports)`);
     }
+  }
+}
+
+async function cmdPrepublish(argv) {
+  const cwd = process.cwd();
+  const flags = parseFlags(argv);
+  const core = await loadCore();
+
+  const pkgJsonPath = join(cwd, "package.json");
+  const pkgJson = readPackageJson(cwd);
+  if (!pkgJson) {
+    throw new Error("No package.json found in current directory");
+  }
+
+  let pkgName = pkgJson.bloodpact?.binaryName;
+  if (!pkgName && existsSync(join(cwd, "package.blood"))) {
+    pkgName = core.parseManifest(readFileSync(join(cwd, "package.blood"), "utf8")).name;
+  }
+  const binaryName = pkgName || pkgJson.name.replace(/^@[^/]+\//, "");
+  const pkgPrefix = pkgJson.bloodpact?.packagePrefix ?? pkgJson.name;
+  const targets = pkgJson.bloodpact?.targets ?? DEFAULT_TARGETS;
+  const version = pkgJson.version;
+  const license = pkgJson.license ?? "Apache-2.0";
+  const repoUrl = typeof pkgJson.repository === "string" ? pkgJson.repository : (pkgJson.repository?.url ?? "");
+  const artifactsDir = flags.artifacts ? resolve(cwd, flags.artifacts) : null;
+
+  const optDeps = { ...(pkgJson.optionalDependencies ?? {}) };
+  let copiedCount = 0;
+
+  for (const triple of targets) {
+    const targetPkgName = `${pkgPrefix}-${triple}`;
+    const binaryFile = `${binaryName}.${triple}.node`;
+    const targetDir = join(cwd, "npm", triple);
+    mkdirSync(targetDir, { recursive: true });
+
+    const manifest = core.generatePlatformPkgJson(targetPkgName, version, binaryFile, triple, license, repoUrl);
+    writeFileSync(join(targetDir, "package.json"), manifest);
+
+    const licensePath = join(cwd, "LICENSE");
+    if (existsSync(licensePath)) {
+      copyFileSync(licensePath, join(targetDir, "LICENSE"));
+    }
+
+    const candidates = [
+      ...(artifactsDir ? [join(artifactsDir, binaryFile), join(artifactsDir, `addon-${triple}`, binaryFile)] : []),
+      join(cwd, binaryFile),
+    ];
+    const found = candidates.find((p) => existsSync(p));
+    if (found) {
+      copyFileSync(found, join(targetDir, binaryFile));
+      copiedCount++;
+    }
+
+    optDeps[targetPkgName] = version;
+  }
+
+  pkgJson.optionalDependencies = optDeps;
+  writeFileSync(pkgJsonPath, `${JSON.stringify(pkgJson, null, 2)}\n`);
+  console.log(`ok: prepared ${targets.length} platform package(s) in npm/ (${copiedCount} binary artifact(s) copied)`);
+}
+
+async function cmdInitCi(argv) {
+  const cwd = process.cwd();
+  const flags = parseFlags(argv);
+  const core = await loadCore();
+
+  const pkgJson = readPackageJson(cwd);
+  let binaryName = pkgJson?.bloodpact?.binaryName;
+  if (!binaryName && existsSync(join(cwd, "package.blood"))) {
+    binaryName = core.parseManifest(readFileSync(join(cwd, "package.blood"), "utf8")).name;
+  }
+  binaryName = binaryName || "addon";
+
+  const wfDir = join(cwd, ".github", "workflows");
+  mkdirSync(wfDir, { recursive: true });
+  writeFileSync(join(wfDir, "ci.yml"), core.generateCiYml());
+  console.log("ok: wrote .github/workflows/ci.yml");
+
+  if (!flags.ciOnly) {
+    writeFileSync(join(wfDir, "release.yml"), core.generateReleaseYml(binaryName));
+    console.log("ok: wrote .github/workflows/release.yml");
   }
 }
 
@@ -310,11 +433,13 @@ const [cmd, ...rest] = process.argv.slice(2);
 try {
   if (cmd === "new") await cmdNew(rest);
   else if (cmd === "build") await cmdBuild(rest);
+  else if (cmd === "prepublish") await cmdPrepublish(rest);
+  else if (cmd === "init-ci") await cmdInitCi(rest);
   else if (cmd === "check") await cmdCheck();
   else if (cmd === "test") await cmdTest();
   else if (cmd === "clean") await cmdClean();
   else {
-    console.log("Usage: bloodpact <new|build|check|test|clean> [options]");
+    console.log("Usage: bloodpact <new|build|prepublish|init-ci|check|test|clean> [options]");
     process.exit(cmd ? 1 : 0);
   }
 } catch (err) {

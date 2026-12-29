@@ -31,6 +31,34 @@ priv fn generate_dts() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpa
     bloodpact.Js.string(generate_dts_str(exports))?
 }
 
+priv fn generate_platform_loader() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let binary_name = bloodpact.Js.arg_str(0)?
+    let pkg_prefix = bloodpact.Js.arg_str(1)?
+    let exports = bloodpact.Js.arg_str_vec(2)?
+    bloodpact.Js.string(generate_platform_loader_str(binary_name, pkg_prefix, exports))?
+}
+
+priv fn generate_platform_pkg_json() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let spec = PlatformPkgSpec {
+        pkg_name: bloodpact.Js.arg_str(0)?,
+        version: bloodpact.Js.arg_str(1)?,
+        binary_file: bloodpact.Js.arg_str(2)?,
+        triple: bloodpact.Js.arg_str(3)?,
+        license: bloodpact.Js.arg_str(4)?,
+        repo_url: bloodpact.Js.arg_str(5)?,
+    }
+    bloodpact.Js.string(generate_platform_pkg_json_str(spec)?)?
+}
+
+priv fn generate_ci_yml() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    bloodpact.Js.string(generate_ci_yml_str())?
+}
+
+priv fn generate_release_yml() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
+    let binary_name = bloodpact.Js.arg_str(0)?
+    bloodpact.Js.string(generate_release_yml_str(binary_name))?
+}
+
 // --- Bridge type-exercise exports (used by integration tests) ---
 
 priv fn add_i64() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
@@ -148,6 +176,10 @@ pub fn dispatch(env: u64, info: u64) -> u64 {
                 11 => counter_add()?
                 12 => counter_drop()?
                 13 => async_sum()?
+                14 => generate_platform_loader()?
+                15 => generate_platform_pkg_json()?
+                16 => generate_ci_yml()?
+                17 => generate_release_yml()?
                 id => fail bloodpact.Error.message("Unknown export id: $id")
             }
         })
@@ -173,6 +205,10 @@ pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
                 m.export_fn("counterAdd", 11)?
                 m.export_fn("counterDrop", 12)?
                 m.export_fn("asyncSum", 13)?
+                m.export_fn("generatePlatformLoader", 14)?
+                m.export_fn("generatePlatformPkgJson", 15)?
+                m.export_fn("generateCiYml", 16)?
+                m.export_fn("generateReleaseYml", 17)?
             }
         }
     }
