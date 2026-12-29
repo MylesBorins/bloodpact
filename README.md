@@ -4,7 +4,7 @@ Node-API (N-API v8) bindings and CLI for writing native Node.js extensions in [B
 
 Write extensions with Blood's effect system (`needs { bloodpact.Node }`) and error handling (`fails { bloodpact.Error }`), compile straight to `.node` binaries with no C++ or `node-gyp`, and publish prebuilt multi-platform packages to npm.
 
-> Pre-alpha: Blood itself is pre-1.0 (`v0.0.26`). `bloodpact` supports macOS (`darwin-arm64`) and Linux (`linux-x64-gnu`, `linux-arm64-gnu`) with Node.js >= 22 (native ESM `.node` imports verified on Node 24.19+ and 26.5+).
+> Pre-alpha: Blood itself is pre-1.0 (`v0.0.26`). `bloodpact` supports macOS (`darwin-arm64`) and Linux (`linux-x64-gnu`, `linux-arm64-gnu`) with Node.js >= 22.
 
 ## Live example
 
@@ -19,7 +19,7 @@ npx image.blood bench
 ### Prerequisites
 - [Blood](https://blood-lang.org) (`curl -fsSL https://blood-lang.org/install.sh | sh`)
 - Clang 16+ (`cc`)
-- Node.js >= 22 (Node >= 24.19 / 26.5 for native `import addon from "./foo.node"`)
+- Node.js >= 22
 
 ### Create, build, and test an addon
 
@@ -30,6 +30,8 @@ npm install
 npx bloodpact build --esm
 npx bloodpact test
 ```
+
+The first build runs `blood pkg lock` to create `package.lock`. Commit it.
 
 ## Writing an extension (`lib.blood`)
 

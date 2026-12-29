@@ -12,7 +12,7 @@ Node-API (N-API v8) bindings and CLI for writing native `.node` extensions in Bl
 
 - Blood toolchain (`blood --version`; install via `curl -fsSL https://blood-lang.org/install.sh | sh`)
 - Clang 16+ (`cc`)
-- Node.js >= 22 (Node >= 24.19 / 26.5 for native ESM `.node` imports)
+- Node.js >= 22
 
 ## Workflow
 
@@ -24,7 +24,7 @@ cd my-addon
 npm install
 ```
 
-Add any Blood dependencies (for example `Dep { name: "image", source: .Blood }`) to `package.blood` and lock them:
+Add any Blood dependencies (for example `Dep { name: "image", source: .Blood }`) to `package.blood` and lock them. `bloodpact build`, `check` and `test` create a missing `package.lock`; run this after every later dependency change:
 
 ```bash
 blood pkg lock

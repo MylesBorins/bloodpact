@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir, platform } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
 
 const CLI_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_VERSION = JSON.parse(readFileSync(join(CLI_ROOT, "package.json"), "utf8")).version;
@@ -23,6 +26,13 @@ function run(cmd, args, cwd) {
   }
   if (res.status !== 0) {
     process.exit(res.status ?? 1);
+  }
+}
+
+/** Creates `package.lock` on first use, since Blood refuses external dependencies without one. */
+function ensureLock(cwd) {
+  if (existsSync(join(cwd, "package.blood")) && !existsSync(join(cwd, "package.lock"))) {
+    run(findBloodBin(), ["pkg", "lock"], cwd);
   }
 }
 
@@ -71,7 +81,7 @@ function newestMtimeMs(dir) {
 
 /**
  * Self-bootstraps `core.node` on first run (or when Blood sources change)
- * and loads it via native Node ESM addon import.
+ * and loads it with `require`, which supports `.node` files on every Node version.
  */
 async function loadCore() {
   const coreNode = join(CLI_ROOT, ".bloodpact", "core.node");
@@ -84,8 +94,7 @@ async function loadCore() {
     console.error("[bloodpact] bootstrapping self-hosted core.node...");
     compileAddon({ cwd: CLI_ROOT, pkgName: "core", outPath: coreNode, dev: false });
   }
-  const mod = await import(pathToFileURL(coreNode).href);
-  return mod.default;
+  return require(coreNode);
 }
 
 const DEFAULT_TARGETS = ["darwin-arm64", "linux-x64-gnu", "linux-arm64-gnu"];
@@ -299,6 +308,7 @@ async function cmdBuild(argv) {
   const binaryName = bpCfg.binaryName ?? pkgName;
   const defaultOut = flags.targetName ? `./${binaryName}.${currentTriple()}.node` : `./${binaryName}.node`;
   const outPath = resolve(cwd, flags.out ?? defaultOut);
+  ensureLock(cwd);
   compileAddon({ cwd, pkgName, outPath, dev: flags.dev });
   console.log(`ok: built ${relative(cwd, outPath) || outPath}`);
 
@@ -511,11 +521,14 @@ async function cmdInitCi(argv) {
 }
 
 async function cmdCheck() {
-  run(findBloodBin(), ["check"], process.cwd());
+  const cwd = process.cwd();
+  ensureLock(cwd);
+  run(findBloodBin(), ["check"], cwd);
 }
 
 async function cmdTest() {
   const cwd = process.cwd();
+  ensureLock(cwd);
   // Pure Blood unit tests run on Blood's VM engine since N-API symbols only exist inside Node.
   run(findBloodBin(), ["test", "--engine", "vm"], cwd);
   await loadCore();
