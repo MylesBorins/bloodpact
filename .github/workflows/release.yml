@@ -23,14 +23,8 @@ jobs:
         with:
           node-version: "26"
 
-      - name: Publish to npm
-        run: |
-          if [ -n "${NPM_TOKEN:-}" ]; then
-            npm config set //registry.npmjs.org/:_authToken "${NPM_TOKEN}"
-          fi
-          npm publish --provenance --access public
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish to npm (OIDC Trusted Publishing)
+        run: npm publish --provenance --access public
 
       - name: Create GitHub Release
         run: gh release create "${GITHUB_REF_NAME}" --generate-notes
