@@ -382,11 +382,15 @@ async function cmdPrepublish(argv) {
   pkgJson.optionalDependencies = optDeps;
   writeFileSync(pkgJsonPath, `${JSON.stringify(pkgJson, null, 2)}\n`);
   console.log(`ok: prepared ${targets.length} platform package(s) in npm/ (${copiedCount} binary artifact(s) copied)`);
+  console.log("note: optionalDependencies were stamped into package.json for publish; do not commit this change to git.");
+}
+
+function npmQuery(args) {
+  return spawnSync("npm", args, { encoding: "utf8" });
 }
 
 async function cmdBootstrapNpm(argv) {
   const cwd = process.cwd();
-  const flags = parseFlags(argv);
   const dryRun = argv.includes("--dry-run");
   const core = await loadCore();
 
@@ -409,19 +413,42 @@ async function cmdBootstrapNpm(argv) {
   const bootstrapRoot = join(cwd, ".bloodpact", "bootstrap-npm");
   rmSync(bootstrapRoot, { recursive: true, force: true });
 
+  // Always check and publish the root package FIRST, before any platform packages.
   const allPackages = [
-    ...targets.map((triple) => ({ name: `${pkgPrefix}-${triple}`, triple })),
     { name: pkgJson.name, triple: null },
+    ...targets.map((triple) => ({ name: `${pkgPrefix}-${triple}`, triple })),
   ];
 
-  const existsOnNpm = (name) => {
-    const res = spawnSync("npm", ["view", name, "version"], { stdio: "ignore" });
-    return res.status === 0;
-  };
+  // Preflight: verify npm login and ensure no package is already owned by someone else
+  // before publishing anything.
+  const alreadyOwned = new Set();
+  if (!dryRun) {
+    const who = npmQuery(["whoami"]);
+    if (who.status !== 0 || !who.stdout.trim()) {
+      throw new Error("Not logged in to npm. Run 'npm login' first.");
+    }
+    const me = who.stdout.trim();
+    for (const entry of allPackages) {
+      const view = npmQuery(["view", entry.name, "version"]);
+      if (view.status === 0) {
+        const owners = npmQuery(["owner", "ls", entry.name]);
+        const ownerNames = (owners.stdout || "")
+          .split("\n")
+          .map((line) => line.trim().split(/\s+/)[0])
+          .filter(Boolean);
+        if (!ownerNames.includes(me)) {
+          throw new Error(
+            `Package '${entry.name}' already exists on npm and is not owned by '${me}'. Choose a different package name before bootstrapping.`,
+          );
+        }
+        alreadyOwned.add(entry.name);
+      }
+    }
+  }
 
   for (const entry of allPackages) {
-    if (!dryRun && existsOnNpm(entry.name)) {
-      console.log(`skip: ${entry.name} already exists on npm`);
+    if (!dryRun && alreadyOwned.has(entry.name)) {
+      console.log(`skip: ${entry.name} already exists on npm (owned by you)`);
       continue;
     }
     const dir = join(bootstrapRoot, entry.triple ?? "_root");

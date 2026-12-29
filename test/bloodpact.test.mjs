@@ -192,13 +192,23 @@ describe("bloodpact CLI end-to-end", () => {
       assert.ok(existsSync(join(demoDir, ".github", "workflows", "ci.yml")));
       assert.ok(existsSync(join(demoDir, ".github", "workflows", "release.yml")));
 
+      const pkgBeforeBootstrap = readFileSync(join(demoDir, "package.json"), "utf8");
       const r6 = spawnSync(process.execPath, [cli, "bootstrap-npm", "--dry-run"], {
         cwd: demoDir,
         encoding: "utf8",
       });
       assert.equal(r6.status, 0, r6.stderr);
-      assert.match(r6.stdout, /would publish dist-addon-darwin-arm64@0\.0\.0-bootstrap/);
+      // Root package MUST be published before platform packages
+      const rootIdx = r6.stdout.indexOf("would publish dist-addon@0.0.0-bootstrap");
+      const darwinIdx = r6.stdout.indexOf("would publish dist-addon-darwin-arm64@0.0.0-bootstrap");
+      assert.ok(rootIdx !== -1 && darwinIdx !== -1, r6.stdout);
+      assert.ok(rootIdx < darwinIdx, "root package must be published before platform packages");
       assert.match(r6.stdout, /https:\/\/www\.npmjs\.com\/package\/dist-addon\/access/);
+      // bootstrap-npm must not mutate root package.json
+      assert.equal(readFileSync(join(demoDir, "package.json"), "utf8"), pkgBeforeBootstrap);
+
+      // prepublish must emit the do-not-commit reminder
+      assert.match(r4.stdout, /do not commit this change to git/i);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
