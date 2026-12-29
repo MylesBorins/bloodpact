@@ -383,6 +383,82 @@ async function cmdPrepublish(argv) {
   console.log(`ok: prepared ${targets.length} platform package(s) in npm/ (${copiedCount} binary artifact(s) copied)`);
 }
 
+async function cmdBootstrapNpm(argv) {
+  const cwd = process.cwd();
+  const flags = parseFlags(argv);
+  const dryRun = argv.includes("--dry-run");
+  const core = await loadCore();
+
+  const pkgJson = readPackageJson(cwd);
+  if (!pkgJson) {
+    throw new Error("No package.json found in current directory");
+  }
+
+  let binaryName = pkgJson.bloodpact?.binaryName;
+  if (!binaryName && existsSync(join(cwd, "package.blood"))) {
+    binaryName = core.parseManifest(readFileSync(join(cwd, "package.blood"), "utf8")).name;
+  }
+  binaryName = binaryName || pkgJson.name.replace(/^@[^/]+\//, "");
+  const pkgPrefix = pkgJson.bloodpact?.packagePrefix ?? pkgJson.name;
+  const targets = pkgJson.bloodpact?.targets ?? DEFAULT_TARGETS;
+  const license = pkgJson.license ?? "Apache-2.0";
+  const repoUrl = typeof pkgJson.repository === "string" ? pkgJson.repository : (pkgJson.repository?.url ?? "");
+
+  const bootstrapVersion = "0.0.0-bootstrap";
+  const bootstrapRoot = join(cwd, ".bloodpact", "bootstrap-npm");
+  rmSync(bootstrapRoot, { recursive: true, force: true });
+
+  const allPackages = [
+    ...targets.map((triple) => ({ name: `${pkgPrefix}-${triple}`, triple })),
+    { name: pkgJson.name, triple: null },
+  ];
+
+  const existsOnNpm = (name) => {
+    const res = spawnSync("npm", ["view", name, "version"], { stdio: "ignore" });
+    return res.status === 0;
+  };
+
+  for (const entry of allPackages) {
+    if (!dryRun && existsOnNpm(entry.name)) {
+      console.log(`skip: ${entry.name} already exists on npm`);
+      continue;
+    }
+    const dir = join(bootstrapRoot, entry.triple ?? "_root");
+    mkdirSync(dir, { recursive: true });
+    let manifest;
+    if (entry.triple) {
+      const raw = JSON.parse(
+        core.generatePlatformPkgJson(entry.name, bootstrapVersion, `${binaryName}.${entry.triple}.node`, entry.triple, license, repoUrl),
+      );
+      raw.files = [];
+      delete raw.main;
+      manifest = `${JSON.stringify(raw, null, 2)}\n`;
+    } else {
+      const rootManifest = {
+        name: pkgJson.name,
+        version: bootstrapVersion,
+        description: pkgJson.description ?? "",
+        license,
+        files: [],
+        ...(repoUrl ? { repository: { type: "git", url: repoUrl } } : {}),
+      };
+      manifest = `${JSON.stringify(rootManifest, null, 2)}\n`;
+    }
+    writeFileSync(join(dir, "package.json"), manifest);
+    if (dryRun) {
+      console.log(`[dry-run] would publish ${entry.name}@${bootstrapVersion} from ${relative(cwd, dir)}`);
+    } else {
+      run("npm", ["publish", "--access", "public", "--tag", "bootstrap"], dir);
+      console.log(`ok: published ${entry.name}@${bootstrapVersion}`);
+    }
+  }
+
+  console.log("\nNext: configure npm Trusted Publishing (OIDC) for release.yml on each package:");
+  for (const entry of allPackages) {
+    console.log(`  https://www.npmjs.com/package/${entry.name}/access`);
+  }
+}
+
 async function cmdInitCi(argv) {
   const cwd = process.cwd();
   const flags = parseFlags(argv);
@@ -434,12 +510,13 @@ try {
   if (cmd === "new") await cmdNew(rest);
   else if (cmd === "build") await cmdBuild(rest);
   else if (cmd === "prepublish") await cmdPrepublish(rest);
+  else if (cmd === "bootstrap-npm") await cmdBootstrapNpm(rest);
   else if (cmd === "init-ci") await cmdInitCi(rest);
   else if (cmd === "check") await cmdCheck();
   else if (cmd === "test") await cmdTest();
   else if (cmd === "clean") await cmdClean();
   else {
-    console.log("Usage: bloodpact <new|build|prepublish|init-ci|check|test|clean> [options]");
+    console.log("Usage: bloodpact <new|build|prepublish|bootstrap-npm|init-ci|check|test|clean> [options]");
     process.exit(cmd ? 1 : 0);
   }
 } catch (err) {

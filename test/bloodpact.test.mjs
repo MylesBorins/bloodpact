@@ -191,6 +191,14 @@ describe("bloodpact CLI end-to-end", () => {
       assert.equal(r5.status, 0, r5.stderr);
       assert.ok(existsSync(join(demoDir, ".github", "workflows", "ci.yml")));
       assert.ok(existsSync(join(demoDir, ".github", "workflows", "release.yml")));
+
+      const r6 = spawnSync(process.execPath, [cli, "bootstrap-npm", "--dry-run"], {
+        cwd: demoDir,
+        encoding: "utf8",
+      });
+      assert.equal(r6.status, 0, r6.stderr);
+      assert.match(r6.stdout, /would publish dist-addon-darwin-arm64@0\.0\.0-bootstrap/);
+      assert.match(r6.stdout, /https:\/\/www\.npmjs\.com\/package\/dist-addon\/access/);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

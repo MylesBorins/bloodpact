@@ -97,6 +97,7 @@ console.log(addon.greet("Node"));
 | `bloodpact new <dir> [--name PKG] [--local PATH]` | Scaffold a standalone Blood + Node addon project |
 | `bloodpact build [--dev \| --release] [--pkg NAME] [--out PATH] [--target-name] [--esm]` | Compile a Blood package into a `.node` addon (and optional `index.mjs` / `index.d.ts`) |
 | `bloodpact prepublish [--artifacts DIR]` | Generate `npm/<triple>/package.json`, copy built `.node` binaries, and sync `optionalDependencies` |
+| `bloodpact bootstrap-npm [--dry-run]` | Publish initial `0.0.0-bootstrap` placeholder packages so npm OIDC Trusted Publishing can be configured |
 | `bloodpact init-ci [--ci-only]` | Generate `.github/workflows/ci.yml` and `release.yml` for 3-platform CI and OIDC publishing |
 | `bloodpact check` | Run `blood check` |
 | `bloodpact test` | Run pure Blood unit tests (`blood test --engine vm`) and Node tests (`node --test`) |
@@ -115,8 +116,9 @@ To ship prebuilt `.node` binaries so end users do not need Blood or Clang instal
      "targets": ["darwin-arm64", "linux-x64-gnu", "linux-arm64-gnu"]
    }
    ```
-3. Build with `npx bloodpact build --release --target-name --esm` to emit `<binaryName>.<triple>.node` and a platform-aware `index.mjs` loader (tries local builds first, then falls back to `optionalDependencies`).
-4. Cut releases with `npm version patch && git push && git push --tags`. The release workflow builds on all three platforms, runs `npx bloodpact prepublish --artifacts artifacts`, and publishes the platform packages and root package via npm OIDC Trusted Publishing.
+3. Run `npx bloodpact bootstrap-npm` once to publish `0.0.0-bootstrap` placeholders for the root and platform packages, then enable OIDC Trusted Publishing (`release.yml`) at the printed npm URLs.
+4. Build with `npx bloodpact build --release --target-name --esm` to emit `<binaryName>.<triple>.node` and a platform-aware `index.mjs` loader (tries local builds first, then falls back to `optionalDependencies`).
+5. Cut releases with `npm version patch && git push && git push --tags`. The release workflow builds on all three platforms, runs `npx bloodpact prepublish --artifacts artifacts`, and publishes the platform packages and root package via npm OIDC Trusted Publishing.
 
 ## Owned state and async Promises
 
