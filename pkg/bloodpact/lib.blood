@@ -114,29 +114,27 @@ pub fn handle_async_i64(data: u64, compute: (u64, i64) -> i64) {
     }
 }
 
-@c_fn("bloodpact_async_i64_complete")
-pub fn async_i64_complete(env: u64, status: i32, data: u64) {
-    provide { bloodpact.sys.Napi } {
-        let .Some(job) = std.hot.try_box_into_inner<AsyncI64Job>(data) else {
-            return
-        }
-        if status == bloodpact.sys.NAPI_OK {
-            let val: u64 = 0
-            let _s1 = bloodpact.sys.Napi.create_int64(env, job.output, mut val)
-            let _s2 = bloodpact.sys.Napi.resolve_deferred(env, job.deferred, val)
-        } else {
-            let msg_bytes = std.bytes.of_str("Async work failed with status $status")
-            let msg_val: u64 = 0
-            let _s1 = bloodpact.sys.Napi.create_string_utf8(
-                env, msg_bytes, std.ffi.CSize.from_u64(msg_bytes.len()), mut msg_val,
-            )
-            let err_val: u64 = 0
-            let _s2 = bloodpact.sys.Napi.create_error(env, 0, msg_val, mut err_val)
-            let _s3 = bloodpact.sys.Napi.reject_deferred(env, job.deferred, err_val)
-        }
-        if job.work != 0 {
-            let _s4 = bloodpact.sys.Napi.delete_async_work(env, job.work)
-        }
+/// Runs inside `@c_fn("bloodpact_async_i64_complete")` on the JS main thread to resolve/reject the Promise.
+pub fn complete_async_i64(env: u64, status: i32, data: u64) needs { bloodpact.sys.Napi } {
+    let .Some(job) = std.hot.try_box_into_inner<AsyncI64Job>(data) else {
+        return
+    }
+    if status == bloodpact.sys.NAPI_OK {
+        let val: u64 = 0
+        let _s1 = bloodpact.sys.Napi.create_int64(env, job.output, mut val)
+        let _s2 = bloodpact.sys.Napi.resolve_deferred(env, job.deferred, val)
+    } else {
+        let msg_bytes = std.bytes.of_str("Async work failed with status $status")
+        let msg_val: u64 = 0
+        let _s1 = bloodpact.sys.Napi.create_string_utf8(
+            env, msg_bytes, std.ffi.CSize.from_u64(msg_bytes.len()), mut msg_val,
+        )
+        let err_val: u64 = 0
+        let _s2 = bloodpact.sys.Napi.create_error(env, 0, msg_val, mut err_val)
+        let _s3 = bloodpact.sys.Napi.reject_deferred(env, job.deferred, err_val)
+    }
+    if job.work != 0 {
+        let _s4 = bloodpact.sys.Napi.delete_async_work(env, job.work)
     }
 }
 

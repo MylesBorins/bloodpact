@@ -122,6 +122,13 @@ pub fn async_exec(_env: u64, data: u64) {
     }
 }
 
+@c_fn("bloodpact_async_i64_complete")
+pub fn async_complete(env: u64, status: i32, data: u64) {
+    provide { bloodpact.sys.Napi } {
+        bloodpact.complete_async_i64(env, status, data)
+    }
+}
+
 @c_fn("bloodpact_dispatch")
 pub fn dispatch(env: u64, info: u64) -> u64 {
     provide { bloodpact.sys.Napi, bloodpact.Js.Live(env, info) } {

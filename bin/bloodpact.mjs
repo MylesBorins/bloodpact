@@ -127,7 +127,7 @@ async function cmdNew(argv) {
     );
     depLine = `Dep { name: "bloodpact", source: .Path { path: "vendor/bloodpact" }, allow_ffi: true }`;
   } else {
-    depLine = `Dep { name: "bloodpact", source: .Git { url: "https://github.com/MylesBorins/bloodpact.git", tag: "v0.1.0", path: "pkg/bloodpact" }, allow_ffi: true }`;
+    depLine = `Dep { name: "bloodpact", source: .Git { url: "https://github.com/MylesBorins/bloodpact.git", tag: "v0.1.1", path: "pkg/bloodpact" }, allow_ffi: true }`;
   }
 
   mkdirSync(join(targetDir, "test"), { recursive: true });

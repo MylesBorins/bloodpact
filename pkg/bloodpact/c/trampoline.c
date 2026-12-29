@@ -3,10 +3,15 @@
 #include <string.h>
 
 extern uint64_t bloodpact_dispatch(uint64_t env, uint64_t info);
-extern void bloodpact_async_i64_complete(uint64_t env, int32_t status, uint64_t data);
 
 __attribute__((weak)) void bloodpact_async_i64_exec(uint64_t env, uint64_t data) {
     (void)env;
+    (void)data;
+}
+
+__attribute__((weak)) void bloodpact_async_i64_complete(uint64_t env, int32_t status, uint64_t data) {
+    (void)env;
+    (void)status;
     (void)data;
 }
 
