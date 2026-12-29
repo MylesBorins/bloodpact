@@ -9,6 +9,7 @@
   "files": [
     "bin",
     "pkg",
+    "skills",
     "workspace.blood",
     "README.md",
     "LICENSE"
