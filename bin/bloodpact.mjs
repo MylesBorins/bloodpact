@@ -6,6 +6,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const CLI_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const CLI_VERSION = JSON.parse(readFileSync(join(CLI_ROOT, "package.json"), "utf8")).version;
 
 function findBloodBin() {
   const envBin = process.env.BLOOD_BIN;
@@ -159,7 +160,7 @@ async function cmdNew(argv) {
     );
     depLine = `Dep { name: "bloodpact", source: .Path { path: "vendor/bloodpact" }, allow_ffi: true }`;
   } else {
-    depLine = `Dep { name: "bloodpact", source: .Git { url: "https://github.com/MylesBorins/bloodpact.git", tag: "v0.1.1", path: "pkg/bloodpact" }, allow_ffi: true }`;
+    depLine = `Dep { name: "bloodpact", source: .Git { url: "https://github.com/MylesBorins/bloodpact.git", tag: "v${CLI_VERSION}", path: "pkg/bloodpact" }, allow_ffi: true }`;
   }
 
   mkdirSync(join(targetDir, "test"), { recursive: true });
@@ -245,7 +246,7 @@ test "formats greeting" {
           clean: "bloodpact clean",
         },
         devDependencies: {
-          bloodpact: "^0.1.0",
+          bloodpact: `^${CLI_VERSION}`,
         },
       },
       null,

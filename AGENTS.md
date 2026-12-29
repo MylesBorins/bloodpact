@@ -10,8 +10,8 @@ Orientation, invariants, and workflow rules for contributors and AI agents worki
 
 - `workspace.blood` — Root Blood workspace with two members:
   - `pkg/bloodpact` — Reusable Blood library (`sys.blood` raw N-API C ABI bindings, `types.blood` `Value`/`Kind`/`Error`, `js.blood` `pub service Js` + `layer Js.Live`, `lib.blood` module/dispatch/async helpers, `c/trampoline.c` pointer & memcpy helpers).
-  - `pkg/core` — Self-hosted Blood addon powering the CLI (`manifest.blood` manifest parser, export scanner, ESM/`.d.ts` wrapper generator; `lib.blood` N-API exports + integration test handlers).
-- `bin/bloodpact.mjs` — Thin zero-dependency Node ESM bootstrapper (`new`, `build`, `check`, `test`, `clean`). Knows only the single build primitive (`blood build --emit staticlib` + platform `cc -shared` linking), bootstraps `.bloodpact/core.node` on first run, and delegates all real CLI logic to `pkg/core`.
+  - `pkg/core` — Self-hosted Blood addon powering the CLI (`manifest.blood` manifest parser, export scanner, ESM/`.d.ts` wrapper generator; `distribute.blood` platform-aware loader, per-target `package.json`, and CI/Release workflow generators; `lib.blood` N-API exports + integration test handlers).
+- `bin/bloodpact.mjs` — Thin zero-dependency Node ESM bootstrapper (`new`, `build`, `prepublish`, `bootstrap-npm`, `init-ci`, `check`, `test`, `clean`). Knows only the single build primitive (`blood build --emit staticlib` + platform `cc -shared` linking), bootstraps `.bloodpact/core.node` on first run, and delegates all real CLI logic to `pkg/core`.
 - `test/bloodpact.test.mjs` — Node integration tests + end-to-end `bloodpact new` scaffold/build/test verification.
 
 ## Invariants
