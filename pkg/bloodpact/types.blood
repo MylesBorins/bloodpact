@@ -12,7 +12,7 @@ pub struct Deferred {
     pub raw: u64
 }
 
-/// Pair returned by `bloodpact.Js.promise()`.
+/// Pair returned by `bloodpact.Node.promise()`.
 @derive(Copy, Eq)
 pub struct PromisePair {
     pub deferred: Deferred
