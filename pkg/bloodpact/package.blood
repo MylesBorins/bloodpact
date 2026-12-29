@@ -5,6 +5,7 @@ Package {
         symbols: ["napi_*", "bloodpact_*"]
         common: Link {
             c_sources: ["c/trampoline.c"]
+            c_flags: ["-fPIC"]
         }
     }
 }
