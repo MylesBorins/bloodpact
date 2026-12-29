@@ -1,6 +1,6 @@
 {
   "name": "bloodpact",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Idiomatic Node-API (N-API) bindings and CLI for writing native Node.js extensions in Blood",
   "type": "module",
   "bin": {
