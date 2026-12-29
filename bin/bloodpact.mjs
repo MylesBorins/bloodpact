@@ -188,20 +188,20 @@ priv fn format_greeting(name: str) -> str {
     "Hello from Blood, $name!"
 }
 
-priv fn greet() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
-    let name = bloodpact.Js.arg_str(0)?
-    bloodpact.Js.string(format_greeting(name))?
+priv fn greet() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
+    let name = bloodpact.Node.arg_str(0)?
+    bloodpact.Node.string(format_greeting(name))?
 }
 
-priv fn add() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
-    let a = bloodpact.Js.arg_i64(0)?
-    let b = bloodpact.Js.arg_i64(1)?
-    bloodpact.Js.int64(a + b)?
+priv fn add() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
+    let a = bloodpact.Node.arg_i64(0)?
+    let b = bloodpact.Node.arg_i64(1)?
+    bloodpact.Node.int64(a + b)?
 }
 
 @c_fn("bloodpact_dispatch")
 pub fn dispatch(env: u64, info: u64) -> u64 {
-    provide { bloodpact.sys.Napi, bloodpact.Js.Live(env, info) } {
+    provide { bloodpact.sys.Napi, bloodpact.Live(env, info) } {
         bloodpact.finish(env, try {
             match bloodpact.dispatch_id(env, info)? {
                 0 => greet()?

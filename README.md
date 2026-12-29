@@ -2,7 +2,7 @@
 
 Node-API (N-API v8) bindings and CLI for writing native Node.js extensions in [Blood](https://github.com/anomalyco/blood).
 
-Write extensions with Blood's effect system (`needs { bloodpact.Js }`) and error handling (`fails { bloodpact.Error }`), compile straight to `.node` binaries with no C++ or `node-gyp`, and publish prebuilt multi-platform packages to npm.
+Write extensions with Blood's effect system (`needs { bloodpact.Node }`) and error handling (`fails { bloodpact.Error }`), compile straight to `.node` binaries with no C++ or `node-gyp`, and publish prebuilt multi-platform packages to npm.
 
 > Pre-alpha: Blood itself is pre-1.0 (`v0.0.26`). `bloodpact` supports macOS (`darwin-arm64`) and Linux (`linux-x64-gnu`, `linux-arm64-gnu`) with Node.js >= 22 (native ESM `.node` imports verified on Node 24.19+ and 26.5+).
 
@@ -33,25 +33,25 @@ npx bloodpact test
 
 ## Writing an extension (`lib.blood`)
 
-The active JS runtime is exposed as a Blood service (`bloodpact.Js`) backed by `bloodpact.Js.Live`. Handlers declare `needs { bloodpact.Js } fails { bloodpact.Error }` with no context threading, raw FFI types, or `std.Unsafe`.
+The active JS runtime is exposed as a Blood service (`bloodpact.Node`) backed by `bloodpact.Live`. Handlers declare `needs { bloodpact.Node } fails { bloodpact.Error }` with no context threading, raw FFI types, or `std.Unsafe`.
 
 ```blood
 namespace my_addon
 
-priv fn greet() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
-    let name = bloodpact.Js.arg_str(0)?
-    bloodpact.Js.string("Hello from Blood, $name!")?
+priv fn greet() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
+    let name = bloodpact.Node.arg_str(0)?
+    bloodpact.Node.string("Hello from Blood, $name!")?
 }
 
-priv fn add() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
-    let a = bloodpact.Js.arg_i64(0)?
-    let b = bloodpact.Js.arg_i64(1)?
-    bloodpact.Js.int64(a + b)?
+priv fn add() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
+    let a = bloodpact.Node.arg_i64(0)?
+    let b = bloodpact.Node.arg_i64(1)?
+    bloodpact.Node.int64(a + b)?
 }
 
 @c_fn("bloodpact_dispatch")
 pub fn dispatch(env: u64, info: u64) -> u64 {
-    provide { bloodpact.sys.Napi, bloodpact.Js.Live(env, info) } {
+    provide { bloodpact.sys.Napi, bloodpact.Live(env, info) } {
         bloodpact.finish(env, try {
             match bloodpact.dispatch_id(env, info)? {
                 0 => greet()?
@@ -97,8 +97,8 @@ console.log(addon.greet("Node"));
 
 - Primitives and containers: `i64`, `f64`, `bool`, UTF-8 `str`, `Object`, `Array`, `Buffer`, `null`, `undefined`.
 - Errors: `bloodpact.Error.message(...)` throws JS `Error`; `bloodpact.Error.type_error(...)` throws JS `TypeError`.
-- Owned native structs: box any `std.Storable` struct with `std.hot.box_new`, hand it to JS via `bloodpact.Js.external(handle)?`, mutate with `std.hot.try_with_box_mut`, and free with `std.hot.try_box_drop`.
-- Async work: call `bloodpact.Js.spawn_async_i64(label, op_id, input)?` to run pure Blood computation on Node's libuv worker threadpool and resolve a JS `Promise`.
+- Owned native structs: box any `std.Storable` struct with `std.hot.box_new`, hand it to JS via `bloodpact.Node.external(handle)?`, mutate with `std.hot.try_with_box_mut`, and free with `std.hot.try_box_drop`.
+- Async work: call `bloodpact.Node.spawn_async_i64(label, op_id, input)?` to run pure Blood computation on Node's libuv worker threadpool and resolve a JS `Promise`.
 
 See [skills/bloodpact/references/api.md](skills/bloodpact/references/api.md) and [pkg/core/lib.blood](pkg/core/lib.blood) for full examples.
 
@@ -147,7 +147,7 @@ npx skills sync
 
 ## Repo layout
 
-- `pkg/bloodpact`: Blood library (`sys.blood` raw N-API C ABI bindings, `js.blood` `service Js` and `layer Js.Live`, `types.blood`, `lib.blood`, and `c/trampoline.c`).
+- `pkg/bloodpact`: Blood library (`sys.blood` raw N-API C ABI bindings, `node.blood` `service Node` and `layer Live`, `types.blood`, `lib.blood`, and `c/trampoline.c`).
 - `pkg/core`: Blood addon used by the CLI to parse `package.blood` manifests, scan `export_fn` calls, and generate loaders, `.d.ts` files, and CI workflows.
 - `bin/bloodpact.mjs`: Zero-dependency Node CLI that bootstraps `.bloodpact/core.node` on first run and drives builds and tests.
 - `skills/bloodpact`: Agent skill (`SKILL.md` + `references/api.md`).

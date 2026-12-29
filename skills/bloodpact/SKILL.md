@@ -32,19 +32,19 @@ blood pkg lock
 
 ### 2. Write Blood handlers
 
-Handlers declare `needs { bloodpact.Js } fails { bloodpact.Error }`. Never thread a context argument or expose `bloodpact.sys.Napi` or `std.Unsafe` in handler signatures.
+Handlers declare `needs { bloodpact.Node } fails { bloodpact.Error }`. Never thread a context argument or expose `bloodpact.sys.Napi` or `std.Unsafe` in handler signatures.
 
 ```blood
 namespace my_addon
 
-priv fn greet() -> bloodpact.Value needs { bloodpact.Js } fails { bloodpact.Error } {
-    let name = bloodpact.Js.arg_str(0)?
-    bloodpact.Js.string("Hello from Blood, $name!")?
+priv fn greet() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
+    let name = bloodpact.Node.arg_str(0)?
+    bloodpact.Node.string("Hello from Blood, $name!")?
 }
 
 @c_fn("bloodpact_dispatch")
 pub fn dispatch(env: u64, info: u64) -> u64 {
-    provide { bloodpact.sys.Napi, bloodpact.Js.Live(env, info) } {
+    provide { bloodpact.sys.Napi, bloodpact.Live(env, info) } {
         bloodpact.finish(env, try {
             match bloodpact.dispatch_id(env, info)? {
                 0 => greet()?
@@ -66,7 +66,7 @@ pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
 }
 ```
 
-For the full `bloodpact.Js` op list, owned native structs (`std.hot` + `External`), and libuv worker-thread `Promise`s, read [references/api.md](references/api.md).
+For the full `bloodpact.Node` op list, owned native structs (`std.hot` + `External`), and libuv worker-thread `Promise`s, read [references/api.md](references/api.md).
 
 ### 3. Build and test
 
