@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { describe, it } from "node:test";
 import { dirname, join, resolve } from "node:path";
@@ -46,6 +46,30 @@ describe("bloodpact self-hosted core addon", () => {
     const dts = core.generateDts(["ping", "parseManifest"]);
     assert.match(dts, /export declare function ping\(/);
     assert.match(dts, /export declare function parseManifest\(/);
+  });
+
+  it("generates platform-aware loader, platform package.json, and CI/Release workflows", () => {
+    const loader = core.generatePlatformLoader("demo", "@acme/demo", ["greet", "add"]);
+    assert.match(loader, /darwin-arm64/);
+    assert.match(loader, /@acme\/demo-\$\{triple\}/);
+    assert.match(loader, /export const \{ greet, add \} = addon;/);
+
+    const macPkg = JSON.parse(
+      core.generatePlatformPkgJson("@acme/demo-darwin-arm64", "1.2.3", "demo.darwin-arm64.node", "darwin-arm64", "MIT", ""),
+    );
+    assert.deepEqual(macPkg.os, ["darwin"]);
+    assert.deepEqual(macPkg.cpu, ["arm64"]);
+    assert.equal(macPkg.libc, undefined);
+
+    const linPkg = JSON.parse(
+      core.generatePlatformPkgJson("@acme/demo-linux-x64-gnu", "1.2.3", "demo.linux-x64-gnu.node", "linux-x64-gnu", "MIT", ""),
+    );
+    assert.deepEqual(linPkg.os, ["linux"]);
+    assert.deepEqual(linPkg.cpu, ["x64"]);
+    assert.deepEqual(linPkg.libc, ["glibc"]);
+
+    assert.match(core.generateCiYml(), /ubuntu-24\.04-arm/);
+    assert.match(core.generateReleaseYml("demo"), /npx bloodpact prepublish --artifacts artifacts/);
   });
 });
 
@@ -126,6 +150,55 @@ describe("bloodpact CLI end-to-end", () => {
 
       const r3 = spawnSync(process.execPath, [cli, "test"], { cwd: demoDir, encoding: "utf8" });
       assert.equal(r3.status, 0, r3.stderr);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("builds target-named binary, runs prepublish, and generates CI workflows", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bloodpact-dist-"));
+    const demoDir = join(tmp, "dist-addon");
+    const cli = join(ROOT, "bin", "bloodpact.mjs");
+    const localPkg = join(ROOT, "pkg", "bloodpact");
+    try {
+      const r1 = spawnSync(process.execPath, [cli, "new", demoDir, "--local", localPkg], { encoding: "utf8" });
+      assert.equal(r1.status, 0, r1.stderr);
+
+      const r2 = spawnSync(process.execPath, [cli, "build", "--target-name", "--esm"], {
+        cwd: demoDir,
+        encoding: "utf8",
+      });
+      assert.equal(r2.status, 0, r2.stderr);
+
+      // Platform-aware loader should load the target-named .node binary cleanly
+      const r3 = spawnSync(process.execPath, [cli, "test"], { cwd: demoDir, encoding: "utf8" });
+      assert.equal(r3.status, 0, r3.stderr);
+
+      const r4 = spawnSync(process.execPath, [cli, "prepublish"], { cwd: demoDir, encoding: "utf8" });
+      assert.equal(r4.status, 0, r4.stderr);
+
+      const rootPkg = JSON.parse(readFileSync(join(demoDir, "package.json"), "utf8"));
+      assert.equal(rootPkg.optionalDependencies["dist-addon-darwin-arm64"], "0.1.0");
+      assert.equal(rootPkg.optionalDependencies["dist-addon-linux-x64-gnu"], "0.1.0");
+      assert.equal(rootPkg.optionalDependencies["dist-addon-linux-arm64-gnu"], "0.1.0");
+
+      const currentTarget =
+        process.platform === "darwin" ? "darwin-arm64" : `linux-${process.arch}-gnu`;
+      assert.ok(existsSync(join(demoDir, "npm", currentTarget, `dist_addon.${currentTarget}.node`)));
+      assert.ok(existsSync(join(demoDir, "npm", currentTarget, "package.json")));
+
+      const r5 = spawnSync(process.execPath, [cli, "init-ci"], { cwd: demoDir, encoding: "utf8" });
+      assert.equal(r5.status, 0, r5.stderr);
+      assert.ok(existsSync(join(demoDir, ".github", "workflows", "ci.yml")));
+      assert.ok(existsSync(join(demoDir, ".github", "workflows", "release.yml")));
+
+      const r6 = spawnSync(process.execPath, [cli, "bootstrap-npm", "--dry-run"], {
+        cwd: demoDir,
+        encoding: "utf8",
+      });
+      assert.equal(r6.status, 0, r6.stderr);
+      assert.match(r6.stdout, /would publish dist-addon-darwin-arm64@0\.0\.0-bootstrap/);
+      assert.match(r6.stdout, /https:\/\/www\.npmjs\.com\/package\/dist-addon\/access/);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
