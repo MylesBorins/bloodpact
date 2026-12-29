@@ -50,5 +50,12 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Run tests on minimum supported Node
+        run: npm test
+
       - name: Verify npm package contents
         run: npm pack --dry-run

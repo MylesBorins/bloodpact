@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { describe, it } from "node:test";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Native ESM addon import (Node 24.19+ / 26.5+)
-import core from "../.bloodpact/core.node";
+const core = createRequire(import.meta.url)("../.bloodpact/core.node");
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -37,9 +37,9 @@ describe("bloodpact self-hosted core addon", () => {
     assert.ok(exports.includes("generateDts"));
   });
 
-  it("generates native ESM wrapper and TypeScript declarations", () => {
+  it("generates ESM wrapper and TypeScript declarations", () => {
     const mjs = core.generateEsmWrapper("./core.node", ["ping", "parseManifest"]);
-    assert.match(mjs, /import addon from "\.\/core\.node";/);
+    assert.match(mjs, /createRequire\(import\.meta\.url\)\("\.\/core\.node"\)/);
     assert.match(mjs, /export const \{ ping, parseManifest \} = addon;/);
     assert.match(mjs, /export default addon;/);
 
@@ -147,6 +147,7 @@ describe("bloodpact CLI end-to-end", () => {
 
       const r2 = spawnSync(process.execPath, [cli, "build", "--esm"], { cwd: demoDir, encoding: "utf8" });
       assert.equal(r2.status, 0, r2.stderr);
+      assert.ok(existsSync(join(demoDir, "package.lock")), "first build must create package.lock");
 
       const r3 = spawnSync(process.execPath, [cli, "test"], { cwd: demoDir, encoding: "utf8" });
       assert.equal(r3.status, 0, r3.stderr);
