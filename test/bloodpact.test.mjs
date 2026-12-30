@@ -34,7 +34,7 @@ describe("bloodpact self-hosted core addon", () => {
   it("generates ESM wrapper and TypeScript declarations", () => {
     const mjs = core.generateEsmWrapper("./core.node", ["ping", "parseManifest"]);
     assert.match(mjs, /createRequire\(import\.meta\.url\)\("\.\/core\.node"\)/);
-    assert.match(mjs, /export const \{ ping, parseManifest \} = addon;/);
+    assert.match(mjs, /export \{ \$ping as ping, \$parseManifest as parseManifest \};/);
     assert.match(mjs, /export default addon;/);
 
     const dts = core.generateDts(["ping", "parseManifest"]);
@@ -46,7 +46,7 @@ describe("bloodpact self-hosted core addon", () => {
     const loader = core.generatePlatformLoader("demo", "@acme/demo", ["greet", "add"]);
     assert.match(loader, /darwin-arm64/);
     assert.match(loader, /@acme\/demo-\$\{triple\}/);
-    assert.match(loader, /export const \{ greet, add \} = addon;/);
+    assert.match(loader, /export \{ \$greet as greet, \$add as add \};/);
 
     const macPkg = JSON.parse(
       core.generatePlatformPkgJson("@acme/demo-darwin-arm64", "1.2.3", "demo.darwin-arm64.node", "darwin-arm64", "MIT", ""),
@@ -126,6 +126,7 @@ describe("bloodpact N-API type conversions & error handling", () => {
     const [a, b] = await Promise.all([core.asyncSum(100), core.asyncSum(1000)]);
     assert.equal(a, 5050);
     assert.equal(b, 500500);
+    await assert.rejects(core.asyncSum(-1), { message: "Async work crashed" });
   });
 });
 
@@ -213,9 +214,79 @@ describe("typed exports", () => {
     assert.equal(caught("other").value, "Offline");
   });
 
+  it("throws when Blood code crashes, and keeps working", () => {
+    assert.throws(() => core.addI32(2 ** 31 - 1, 1), (err) => {
+      assert.equal(err.code, "ERR_BLOOD_TRAP");
+      assert.match(err.message, /integer_overflow/);
+      return true;
+    });
+    assert.equal(core.addI32(1, 2), 3);
+  });
+
+  it("keeps error messages that contain NUL", () => {
+    assert.throws(() => core.failWithError("a\0b"), { name: "Error", message: "a\0b" });
+  });
+
   it("passes on exceptions thrown while reading arguments", () => {
     const boom = new RangeError("from a getter");
     assert.throws(() => core.echoScalars({ get byte() { throw boom; } }), (err) => err === boom);
+  });
+
+  it("runs async operations off the JS thread with any data type", async () => {
+    const pending = core.sumAsync([1, 2, 3], 10);
+    assert.ok(pending instanceof Promise);
+    assert.equal(await pending, 60);
+    assert.equal(await core.sumAsync([]), 0);
+    const bytes = new Uint8Array(100_000).fill(7);
+    const shape = { $: "Pair", _0: 1, _1: "x" };
+    const out = await core.echoAsync(scalars, shape, bytes);
+    assert.deepEqual({ value: out.value, shape: out.shape }, { value: scalars, shape });
+    assert.deepEqual(new Uint8Array(out.bytes), bytes);
+    const many = await Promise.all(Array.from({ length: 500 }, (_, i) => core.sumAsync([i, 1])));
+    assert.deepEqual(many, Array.from({ length: 500 }, (_, i) => i + 1));
+  });
+
+  it("keeps the event loop running during async operations", async () => {
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 5);
+    await core.spinAsync(200);
+    clearInterval(timer);
+    assert.ok(ticks >= 5, `only ${ticks} ticks`);
+  });
+
+  it("copies async arguments before returning", async () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    const pending = core.echoAsync(scalars, "Dot", bytes);
+    bytes.fill(9);
+    assert.deepEqual([...(await pending).bytes], [1, 2, 3]);
+  });
+
+  it("rejects async failures, bad arguments and crashes", async () => {
+    await assert.rejects(core.failAsync("rejected"), {
+      name: "BloodError", type: "core.Rejected", message: "not allowed", value: { message: "not allowed", code: 7 },
+    });
+    await assert.rejects(core.failAsync("busy"), { type: "core.Broken", value: { $: "Busy", retryAfter: 30 } });
+    await assert.rejects(core.failAsync("type"), { name: "TypeError", message: "wrong kind" });
+    await assert.rejects(core.failAsync("other"), { name: "Error", message: "a\0b" });
+    await assert.rejects(core.sumAsync("x"), { name: "TypeError", message: "values: expected array, got string" });
+    await assert.rejects(core.sumAsync([2 ** 32 - 1, 1]), { code: "ERR_BLOOD_TRAP", message: /integer_overflow/ });
+    await assert.rejects(core.nodeAsync(), { message: "`bloodpact.Node` is not available in an async operation" });
+    const boom = new RangeError("from a getter");
+    await assert.rejects(core.echoAsync({ get byte() { throw boom; } }, "Dot", new Uint8Array()), (err) => err === boom);
+    assert.equal(await core.sumAsync([1]), 1);
+  });
+
+  it("survives a worker thread that exits during async operations", async () => {
+    const addon = JSON.stringify(join(ROOT, ".bloodpact", "core.node"));
+    const source = `const core = require(${addon});
+      for (let i = 0; i < 20; i++) core.spinAsync(20);
+      core.sumAsync([1, 2]).then((n) => require("node:worker_threads").parentPort.postMessage(n));`;
+    const script = `const { Worker } = require("node:worker_threads");
+      const w = new Worker(${JSON.stringify(source)}, { eval: true });
+      setTimeout(() => w.terminate().then(() => console.log("terminated")), 60);`;
+    const res = spawnSync(process.execPath, ["-e", script], { encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /terminated/);
   });
 
   it("generates declarations that TypeScript checks", () => {
@@ -250,6 +321,9 @@ describe("typed exports", () => {
         ["@derive(bloodpact.Api) pub service Bad { fn go(mut n: u32) }", /go\.n: `mut` parameters/],
         ["@derive(bloodpact.Api) pub service Bad { fn go_on(); fn goOn() }", /two operations export the name `goOn`/],
         ["@derive(bloodpact.Api) pub service Bad { fn delete() }", /`delete` is a reserved word/],
+        ["@derive(bloodpact.Api) pub service Bad { fn go(a_b: u32, aB: u32) }", /go\.aB: another name here is also `aB`/],
+        ["@derive(bloodpact.Data) pub struct Twin { a_b: u32, aB: u32 }", /aB: another name here is also `aB`/],
+        ["@derive(bloodpact.Api) pub service Bad { @bloodpact.async fn go(v: Vec<bloodpact.Value>) }", /go\.v: `bloodpact\.Value` cannot be used in an async/],
         ["@derive(bloodpact.Data) pub struct Tree { kids: Vec<Tree> }", /kids: recursive types cannot cross/],
         ["@derive(bloodpact.Data) pub struct Twice { v: Option<Option<u32>> }", /v: .*nested `Option`/],
       ];
@@ -272,6 +346,36 @@ describe("typed exports", () => {
 });
 
 describe("bloodpact CLI end-to-end", () => {
+  it("lets exports share names with the loader's own code", () => {
+    const names = ["addon", "require", "process", "createRequire", "triple"];
+    const tmp = mkdtempSync(join(tmpdir(), "bloodpact-names-"));
+    try {
+      cpSync(join(ROOT, ".bloodpact", "core.node"), join(tmp, "demo.node"));
+      writeFileSync(join(tmp, "plain.mjs"), core.generateEsmWrapper("./demo.node", names));
+      writeFileSync(join(tmp, "platform.mjs"), core.generatePlatformLoader("demo", "demo", names));
+      const script = 'for (const f of ["plain", "platform"]) console.log(Object.keys(await import(`./${f}.mjs`)).length);';
+      const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], { cwd: tmp, encoding: "utf8" });
+      assert.equal(res.stdout, "6\n6\n", res.stderr);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("names the Blood version it needs", { skip: process.platform === "win32" }, () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bloodpact-version-"));
+    try {
+      const fake = join(tmp, "blood");
+      writeFileSync(fake, "#!/bin/sh\necho 'blood 0.0.23 (#abc)'\n", { mode: 0o755 });
+      const res = spawnSync(process.execPath, [join(ROOT, "bin", "bloodpact.mjs"), "check"], {
+        cwd: tmp, encoding: "utf8", env: { ...process.env, BLOOD_BIN: fake },
+      });
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /needs Blood 0\.0\.26 or newer, but '.*' is 0\.0\.23/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("scaffolds, builds, and tests a brand-new standalone addon via `bloodpact new`", () => {
     const tmp = mkdtempSync(join(tmpdir(), "bloodpact-e2e-"));
     const demoDir = join(tmp, "demo-addon");

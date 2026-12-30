@@ -314,6 +314,12 @@ priv fn check_type(s: std.meta.Schema, ty: std.meta.Ty, at: str) fails { std.met
     }
 }
 
+/// Refuses a second name that is the same in JavaScript, such as `a_b` and `aB`.
+priv fn check_unique(mut taken: Vec<str>, name: str, at: str) fails { std.meta.Refused } {
+    if taken.contains(name) { fail refuse(at, "another name here is also `$name` in JavaScript; rename one") }
+    taken.push(name.clone())
+}
+
 /// `f`'s property name. Positional fields are `_0`, `_1` and so on.
 priv fn field_key(fields: Vec<std.meta.Field>, i: u64) -> str {
     if std.meta.is_positional(fields.view_of()) { return "_$i" }
@@ -396,6 +402,7 @@ priv fn data_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Re
         let slots: Vec<std.meta.Expr> = []
         let entries: Vec<std.meta.Expr> = []
         let inits: Vec<std.meta.FieldInit> = []
+        let keys: Vec<str> = []
         for i in 0..fields.len() {
             let f = fields[i]
             let at = match variant { .Some(name) => "$name.${f.name}", .None => f.name.clone() }
@@ -404,6 +411,7 @@ priv fn data_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Re
             let seen: Vec<u64> = []
             if reaches(s, f.ty, target, mut seen) { fail refuse(at, "recursive types cannot cross to JavaScript") }
             let key = field_key(fields, i)
+            check_unique(mut keys, key, at)?
             let bound = std.meta.local(mut b, "bp_f_".concat(f.name))
             slots.push(quote { $slot::<$(f.ty)>($key) })
             entries.push(quote { $entry::<$(f.ty)>($key, move $bound) })

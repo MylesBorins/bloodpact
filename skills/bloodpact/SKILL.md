@@ -10,7 +10,7 @@ Node-API (N-API v8) bindings and CLI for writing native `.node` extensions in Bl
 
 ## Prerequisites
 
-- Blood toolchain (`blood --version`; install via `curl -fsSL https://blood-lang.org/install.sh | sh`)
+- Blood 0.0.26 or newer (`blood --version`; install via `curl -fsSL https://blood-lang.org/install.sh | sh`)
 - Clang 16+ (`cc`)
 - Node.js >= 22
 
@@ -62,10 +62,12 @@ pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
 
 - Structs and enums that cross to JavaScript need `@derive(bloodpact.Data)`.
 - Declare expected failures as `fails { MyFailure }`, where `MyFailure` derives `bloodpact.Data`. JavaScript gets a `BloodError` with `type` and `value`.
+- Mark slow functions `@bloodpact.async` to run them on libuv's thread pool and return a `Promise`. They cannot use `bloodpact.Value` or `bloodpact.Node`.
+- A crash in Blood code, such as integer overflow, throws an `Error` with `code: "ERR_BLOOD_TRAP"`.
 - Prefer `u32`, `i32` or `f64` for everyday numbers. `i64` and `u64` are `bigint` in JavaScript.
 - Maps, tuples and recursive types cannot cross. The build names the argument that needs changing.
 
-For the type table, the `bloodpact.Node` op list, owned native structs (`std.hot` + `External`), and libuv worker-thread `Promise`s, read [references/api.md](references/api.md).
+For the type table, the `bloodpact.Node` op list, and owned native structs (`std.hot` + `External`), read [references/api.md](references/api.md).
 
 ### 3. Build and test
 

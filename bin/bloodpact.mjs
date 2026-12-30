@@ -11,12 +11,25 @@ const require = createRequire(import.meta.url);
 const CLI_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CLI_VERSION = JSON.parse(readFileSync(join(CLI_ROOT, "package.json"), "utf8")).version;
 
+const MIN_BLOOD = [0, 0, 26];
+let bloodBin;
+
 function findBloodBin() {
+  if (bloodBin) return bloodBin;
   const envBin = process.env.BLOOD_BIN;
-  if (envBin && existsSync(envBin)) return envBin;
   const homeBin = join(homedir(), ".blood", "bin", "blood");
-  if (existsSync(homeBin)) return homeBin;
-  return "blood";
+  const bin = envBin && existsSync(envBin) ? envBin : existsSync(homeBin) ? homeBin : "blood";
+  const res = spawnSync(bin, ["--version"], { encoding: "utf8" });
+  if (res.error) {
+    throw new Error(`Could not run '${bin}': ${res.error.message}. Install Blood from https://blood-lang.org or set BLOOD_BIN.`);
+  }
+  const version = /^blood (\d+)\.(\d+)\.(\d+)/.exec(res.stdout)?.slice(1).map(Number);
+  // An unreleased build may print something else; let the compiler decide.
+  const diff = version?.map((n, i) => n - MIN_BLOOD[i]).find((n) => n !== 0) ?? 0;
+  if (diff < 0) {
+    throw new Error(`bloodpact needs Blood ${MIN_BLOOD.join(".")} or newer, but '${bin}' is ${version.join(".")}`);
+  }
+  return (bloodBin = bin);
 }
 
 function run(cmd, args, cwd) {

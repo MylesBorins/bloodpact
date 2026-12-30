@@ -17,7 +17,7 @@ npx image.blood bench
 ## Quickstart
 
 ### Prerequisites
-- [Blood](https://blood-lang.org) (`curl -fsSL https://blood-lang.org/install.sh | sh`)
+- [Blood](https://blood-lang.org) 0.0.26 or newer (`curl -fsSL https://blood-lang.org/install.sh | sh`)
 - Clang 16+ (`cc`)
 - Node.js >= 22
 
@@ -120,11 +120,30 @@ try {
 }
 ```
 
-`fails { bloodpact.Error }` throws a plain `Error` or `TypeError` instead.
+`index.d.ts` exports a matching `BloodError<Type, Value>` type. `fails { bloodpact.Error }` throws a plain `Error` or `TypeError` instead.
+
+If Blood code crashes, for example on integer overflow, the call throws an `Error` with `code: "ERR_BLOOD_TRAP"` and the source location.
+
+## Async functions
+
+Mark a function with `@bloodpact.async` to run it on libuv's thread pool and return a `Promise`:
+
+```blood
+@derive(bloodpact.Api)
+pub service Hashes {
+    @bloodpact.async fn digest(input: Vec<u8>) -> Vec<u8>
+}
+```
+
+```ts
+export declare function digest(input: Uint8Array): Promise<Uint8Array>;
+```
+
+The layer function is ordinary Blood code. Arguments are copied before the call returns, and bad arguments, declared failures and crashes reject the promise. Async functions run off the JavaScript thread, so they cannot take or return `bloodpact.Value` or call `bloodpact.Node`.
 
 ## Working with Node directly
 
-For owned native structs, promises or work on libuv's thread pool, take and return `bloodpact.Value` and call the `bloodpact.Node` service. Give the layer `needs { bloodpact.Node }`, and add `bloodpact.Live(env, info)` to `provide` in `dispatch`. You can also register exports by hand with `m.export_fn`.
+For owned native structs or promises you resolve yourself, take and return `bloodpact.Value` and call the `bloodpact.Node` service. Give the layer `needs { bloodpact.Node }`, and add `bloodpact.Live(env, info)` to `provide` in `dispatch`. You can also register exports by hand with `m.export_fn`.
 
 See [skills/bloodpact/references/api.md](skills/bloodpact/references/api.md) and [pkg/core/lib.blood](pkg/core/lib.blood) for full examples.
 
@@ -173,7 +192,7 @@ npx skills sync
 
 ## Repo layout
 
-- `pkg/bloodpact`: Blood library (`sys.blood` raw N-API C ABI bindings, `api.blood` and `data.blood` derives, `node.blood` `service Node` and `layer Live`, `types.blood`, `lib.blood`, and `c/trampoline.c`).
+- `pkg/bloodpact`: Blood library (`sys.blood` raw N-API C ABI bindings, `api.blood`, `async.blood` and `data.blood` derives and runtime, `node.blood` `service Node` and `layer Live`, `types.blood`, `lib.blood`, and `c/trampoline.c`).
 - `pkg/core`: Blood addon used by the CLI to parse `package.blood` manifests, scan `export_fn` calls, and generate loaders, `.d.ts` files, and CI workflows.
 - `bin/bloodpact.mjs`: Zero-dependency Node CLI that bootstraps `.bloodpact/core.node` on first run and drives builds and tests.
 - `skills/bloodpact`: Agent skill (`SKILL.md` + `references/api.md`).

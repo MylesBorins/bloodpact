@@ -23,6 +23,8 @@
 | Enum deriving `bloodpact.Data` | Union tagged with `$` | Variants without fields are strings; positional fields are `_0`, `_1` |
 | `bloodpact.Value` | `unknown` | Passed through unread |
 
+`@bloodpact.async` before an operation runs it on libuv's thread pool and returns a `Promise`. Any `Data` type works except those containing `bloodpact.Value`. The layer is created again on the worker thread for each call, and `bloodpact.Node` calls in it fail.
+
 A layer that calls `bloodpact.Node` declares `needs { bloodpact.Node }`, and `dispatch` provides `bloodpact.Live(env, info)` before it:
 
 ```blood
@@ -132,7 +134,9 @@ priv fn counter_drop() -> bloodpact.Value needs { bloodpact.Node } fails { blood
 }
 ```
 
-### Background Work on libuv Threadpool
+### Background Work Registered by Hand
+
+Use `@bloodpact.async` in an `Api` service where possible. `spawn_async_i64` serves addons that register exports with `m.export_fn`, and carries one `i64` each way.
 
 ```blood
 priv fn sum_up_to(n: i64) -> i64 {

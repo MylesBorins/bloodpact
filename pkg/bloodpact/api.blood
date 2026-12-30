@@ -10,6 +10,7 @@ pub struct Op {
     pub params: Vec<Slot>
     pub result: Shape
     pub fails: Vec<Failure>
+    pub is_async: bool
 }
 
 /// Exports a service's operations to Node. `@derive(bloodpact.Api)` on service `T` writes
@@ -22,6 +23,8 @@ pub struct Op {
         bloodpact.internal.slot, bloodpact.internal.take, bloodpact.internal.register,
         bloodpact.internal.args, bloodpact.internal.reply, bloodpact.internal.thrown,
         bloodpact.internal.unknown, bloodpact.internal.throw, bloodpact.dispatch_id,
+        bloodpact.async, bloodpact.internal.spawn, bloodpact.internal.settle, bloodpact.internal.job_op,
+        bloodpact.internal.job_args, bloodpact.internal.job_done, bloodpact.internal.job_failed, bloodpact.Value,
         bloodpact.Error, bloodpact.Js, bloodpact.Op, bloodpact.sys.Napi, std.Vec,
     ],
 )
@@ -29,8 +32,15 @@ pub trait Api {}
 
 // --- Helpers called by derived code ---
 
-pub fn bloodpact.internal.op(name: str, doc: str, move params: Vec<Slot>, move result: Shape, move fails: Vec<Failure>) -> Op {
-    Op { name: name.clone(), doc: doc.clone(), params, result, fails }
+pub fn bloodpact.internal.op(
+    name: str,
+    doc: str,
+    move params: Vec<Slot>,
+    move result: Shape,
+    move fails: Vec<Failure>,
+    is_async: bool,
+) -> Op {
+    Op { name: name.clone(), doc: doc.clone(), params, result, fails, is_async }
 }
 
 pub fn bloodpact.internal.failure<T: Data>(path: str) -> Failure { Failure { path: path.clone(), shape: T.shape() } }
@@ -64,8 +74,11 @@ pub fn bloodpact.internal.args(env: u64, info: u64, params: Vec<Slot>) -> Vec<Js
 }
 
 pub fn bloodpact.internal.reply<T: Data>(env: u64, move v: T) -> u64 needs { bloodpact.sys.Napi } fails { Error } {
-    let js = T.to_js(move v)
-    provide { Live(env, 0) } { write_js(js)?.raw }
+    bloodpact.internal.write(env, T.to_js(move v))?.raw
+}
+
+pub fn bloodpact.internal.write(env: u64, js: Js) -> Value needs { bloodpact.sys.Napi } fails { Error } {
+    provide { Live(env, 0) } { write_js(js)? }
 }
 
 /// Registers every operation by its position in `ops`, and attaches the TypeScript declarations
@@ -235,25 +248,39 @@ priv fn write_fields(obj: Value, entries: Vec<Entry>) -> Value needs { Node } fa
     obj
 }
 
-/// Throws a declared failure: an `Error` named `BloodError` with `type` and `value`. A string
-/// `message` field becomes the error's message.
-priv fn throw_failure(env: u64, path: str, value: Js) needs { bloodpact.sys.Napi } fails { Error } {
-    let text = path.clone()
-    if value is .Record { entries } | .Case { entries, .. } {
-        for e in entries {
-            if e.key == "message" && e.value is .Str { v } { text = v.clone() }
+/// The JS error for `err`. A declared failure is an `Error` named `BloodError` with `type` and
+/// `value`, and a string `message` field becomes its message.
+priv fn error_value(env: u64, err: Error) -> Value needs { bloodpact.sys.Napi } fails { Error } {
+    let text = match err {
+        .Message { text } | .Type { text } => text.clone()
+        .NapiStatus { status, context } => "N-API error ($status) in $context"
+        .Thrown { path, value } => message_of(value) ?? path
+    }
+    let msg = raw_string(env, text)?
+    let out: u64 = 0
+    if err is .Type { .. } {
+        check_status(bloodpact.sys.Napi.create_type_error(env, 0, msg.raw, mut out), "napi_create_type_error")?
+    } else {
+        check_status(bloodpact.sys.Napi.create_error(env, 0, msg.raw, mut out), "napi_create_error")?
+    }
+    let obj = Value { raw: out }
+    if err is .Thrown { path, value } {
+        provide { Live(env, 0) } {
+            Node.set(obj, "name", Node.string("BloodError")?)?
+            Node.set(obj, "type", Node.string(path)?)?
+            Node.set(obj, "value", write_js(value)?)?
         }
     }
-    provide { Live(env, 0) } {
-        let msg = Node.string(text)?
-        let err: u64 = 0
-        check_status(bloodpact.sys.Napi.create_error(env, 0, msg.raw, mut err), "napi_create_error")?
-        let obj = Value { raw: err }
-        Node.set(obj, "name", Node.string("BloodError")?)?
-        Node.set(obj, "type", Node.string(path)?)?
-        Node.set(obj, "value", write_js(value)?)?
-        check_status(bloodpact.sys.Napi.throw_value(env, err), "napi_throw")?
+    obj
+}
+
+priv fn message_of(value: Js) -> Option<str> {
+    if value is .Record { entries } | .Case { entries, .. } {
+        for e in entries {
+            if e.key == "message" && e.value is .Str { v } { return .Some(v.clone()) }
+        }
     }
+    .None
 }
 
 // --- TypeScript ---
@@ -282,7 +309,7 @@ priv fn ts_claim(name: str, path: str, mut names: Vec<str>, mut paths: Vec<str>)
     for i in 0..names.len() {
         if names[i] != name { continue }
         if paths[i] == path { return false }
-        fail Error.message("`${paths[i]}` and `$path` would both be the TypeScript type `$name`; rename one")
+        fail Error.message("`${paths[i]}` and `$path` would both be the TypeScript type `$name`; rename one".replace("`$TS_GLOBALS`", TS_GLOBALS))
     }
     names.push(name.clone())
     paths.push(path.clone())
@@ -314,11 +341,20 @@ priv fn ts_named(shape: Shape, mut names: Vec<str>, mut paths: Vec<str>, mut out
     }
 }
 
+/// Global types the declarations use, which an addon's own types must not replace.
+priv const TS_GLOBALS: str = "a type JavaScript already has"
+
 /// TypeScript declarations for `ops`.
 pub fn dts(ops: Vec<Op>) -> str fails { Error } {
     let out = "// Generated by bloodpact\n"
-    let names: Vec<str> = []
-    let paths: Vec<str> = []
+    let names: Vec<str> = ["Error", "Promise", "Uint8Array", "BloodError"]
+    let paths: Vec<str> = [TS_GLOBALS.clone() for _ in names]
+    let throws = for op in ops { if !op.fails.is_empty() { break true } } else { false }
+    if throws {
+        out.push("/** A failure an exported function declares. */\n")
+        out.push("export interface BloodError<Type extends string = string, Value = unknown> extends Error {\n")
+        out.push("  name: \"BloodError\";\n  type: Type;\n  value: Value;\n}\n")
+    }
     for op in ops {
         for p in op.params { ts_named(p.shape, mut names, mut paths, mut out)? }
         ts_named(op.result, mut names, mut paths, mut out)?
@@ -327,7 +363,7 @@ pub fn dts(ops: Vec<Op>) -> str fails { Error } {
     for op in ops {
         let notes: Vec<str> = []
         if !op.doc.is_empty() { for line in op.doc.lines() { notes.push(line.clone()) } }
-        for f in op.fails { notes.push("@throws {BloodError} `${f.path}` with value `${ts_type(f.shape)}`") }
+        for f in op.fails { notes.push("@throws {BloodError<\"${f.path}\", ${ts_type(f.shape)}>}") }
         if !notes.is_empty() {
             out.push("/**\n")
             for n in notes { out.push(" * ${std.text.replace(n, "*/", "*\\/")}\n") }
@@ -338,11 +374,12 @@ pub fn dts(ops: Vec<Op>) -> str fails { Error } {
         for i in 0..op.params.len() { if !(op.params[i].shape is .Opt { .. }) { required = i + 1 } }
         let params: Vec<str> = []
         for i in 0..op.params.len() { params.push(ts_slot(op.params[i], i >= required)) }
-        out.push("export declare function ${op.name}(${std.text.join(params, ", ")}): ${ts_type(op.result)};\n")
+        let result = if op.is_async { "Promise<${ts_type(op.result)}>" } else { ts_type(op.result) }
+        out.push("export declare function ${op.name}(${std.text.join(params, ", ")}): $result;\n")
     }
-    out.push("declare const addon: {\n")
+    out.push("declare const $$addon: {\n")
     for op in ops { out.push("  ${op.name}: typeof ${op.name};\n") }
-    out.push("};\nexport default addon;\n")
+    out.push("};\nexport default $$addon;\n")
     out
 }
 
@@ -354,6 +391,13 @@ priv fn sig(name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
 
 /// Names that cannot be a JavaScript export or parameter.
 priv const RESERVED: str = " arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield "
+
+priv fn check_thread_safe(s: std.meta.Schema, ty: std.meta.Ty, value: std.meta.Def, at: str) fails { std.meta.Refused } {
+    let seen: Vec<u64> = []
+    if reaches(s, ty, value, mut seen) {
+        fail refuse(at, "`bloodpact.Value` cannot be used in an async operation, which runs off the JavaScript thread")
+    }
+}
 
 priv fn check_name(name: str, at: str) fails { std.meta.Refused } {
     if RESERVED.contains(" $name ") { fail refuse(at, "`$name` is a reserved word in JavaScript; rename it") }
@@ -377,6 +421,14 @@ priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
     let throw_fn = std.meta.declared_use(s, "bloodpact.internal.throw")?
     let dispatch_id = std.meta.declared_use(s, "bloodpact.dispatch_id")?
     let error = std.meta.declared_use(s, "bloodpact.Error")?
+    let async_mark = std.meta.declared_use(s, "bloodpact.async")?
+    let spawn = std.meta.declared_use(s, "bloodpact.internal.spawn")?
+    let settle = std.meta.declared_use(s, "bloodpact.internal.settle")?
+    let job_op = std.meta.declared_use(s, "bloodpact.internal.job_op")?
+    let job_args = std.meta.declared_use(s, "bloodpact.internal.job_args")?
+    let job_done = std.meta.declared_use(s, "bloodpact.internal.job_done")?
+    let job_failed = std.meta.declared_use(s, "bloodpact.internal.job_failed")?
+    let value_def = std.meta.declared_use(s, "bloodpact.Value")?
     let target = s.target
 
     let b = std.meta.builder(s)
@@ -394,6 +446,7 @@ priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
     let names: Vec<str> = []
     let op_exprs: Vec<std.meta.Expr> = []
     let arms: Vec<std.meta.MatchArm> = []
+    let job_arms: Vec<std.meta.MatchArm> = []
     for i in 0..ops.len() {
         let op = ops[i]
         let name = bloodpact.internal.camel(op.sig.name)
@@ -402,19 +455,26 @@ priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
         }
         names.push(name.clone())
         check_name(name, op.sig.name)?
-        check_type(s, op.sig.return_type, "the result of ${op.sig.name}")?
+        let is_async = for a in op.attrs { if a.by.id == async_mark.id { break true } } else { false }
+        let result_at = "the result of ${op.sig.name}"
+        check_type(s, op.sig.return_type, result_at)?
+        if is_async { check_thread_safe(s, op.sig.return_type, value_def, result_at)? }
 
         let slots: Vec<std.meta.Expr> = []
         let steps: Vec<std.meta.Step> = []
         let call_args: Vec<std.meta.CallArg> = []
+        let param_names: Vec<str> = []
         for k in 0..op.sig.params.len() {
             let p = op.sig.params[k]
             let where_at = "${op.sig.name}.${p.name}"
             if std.meta.is_inout(p.convention) { fail refuse(where_at, "`mut` parameters cannot come from JavaScript") }
             if p.refined is .Some(_) { fail refuse(where_at, "refined types cannot cross to JavaScript; use the base type") }
-            check_name(bloodpact.internal.camel(p.name), where_at)?
+            let key = bloodpact.internal.camel(p.name)
+            check_name(key, where_at)?
+            check_unique(mut param_names, key, where_at)?
             check_type(s, p.ty, where_at)?
-            slots.push(quote { $slot::<$(p.ty)>($(bloodpact.internal.camel(p.name))) })
+            if is_async { check_thread_safe(s, p.ty, value_def, where_at)? }
+            slots.push(quote { $slot::<$(p.ty)>($key) })
             let items = std.meta.local(mut b, "bp_items")
             let at = std.meta.u64_lit(mut b, k)
             let local = std.meta.numbered("bp_p_", k)
@@ -434,6 +494,7 @@ priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
                 let (variant, fields) = row
                 let inits: Vec<std.meta.FieldInit> = []
                 for f in fields {
+                    if is_async { check_thread_safe(s, f.ty, value_def, "failure `${f_info.path}` of ${op.sig.name}")? }
                     inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, "bp_e_".concat(f.name)) })
                 }
                 let pat = bind_all(mut b, d, variant, "bp_e_", fields)
@@ -442,7 +503,7 @@ priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
                 catches.push(std.meta.arm(mut b, pat, std.meta.push_expr(mut b, .Fail { value })))
             }
         }
-        op_exprs.push(quote { $op_fn($name, $(op.doc), [..$slots], $shape_of::<$(op.sig.return_type)>(), [..$failures]) })
+        op_exprs.push(quote { $op_fn($name, $(op.doc), [..$slots], $shape_of::<$(op.sig.return_type)>(), [..$failures], $is_async) })
 
         let called = std.meta.push_expr(mut b, .Call {
             callee: target, type_args: [], has_member: true, member: op.sig.name.clone(), args: call_args,
@@ -451,17 +512,33 @@ priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
         if catches.len() > 0 { called = std.meta.push_expr(mut b, .Try { body: called, arms: catches, pass_on: passes }) }
         let out = std.meta.local(mut b, "bp_out")
         steps.push(std.meta.Step.Let { name: "bp_out", ty: op.sig.return_type, value: called })
-        let tail = quote { $reply::<$(op.sig.return_type)>($env, move $out)? }
-        let body = std.meta.seq(mut b, steps, tail)
-        let read = quote { $args($env, $info_p, [..$slots])? }
-        body = std.meta.let_expr(mut b, "bp_items", items_ty, read, body)
-        arms.push(std.meta.arm(mut b, std.meta.push_pat(mut b, .U64 { value: i }), body))
+        let at = std.meta.push_pat(mut b, .U64 { value: i })
+        let read = if is_async {
+            let id = std.meta.u64_lit(mut b, i)
+            arms.push(std.meta.arm(mut b, at, quote { $spawn($env, $info_p, $id, $name, [..$slots])? }))
+            quote { $job_args($info_p)? }
+        } else {
+            quote { $args($env, $info_p, [..$slots])? }
+        }
+        let tail = if is_async {
+            quote { $job_done::<$(op.sig.return_type)>($info_p, move $out) }
+        } else {
+            quote { $reply::<$(op.sig.return_type)>($env, move $out)? }
+        }
+        let body = std.meta.let_expr(mut b, "bp_items", items_ty, read, std.meta.seq(mut b, steps, tail))
+        let arm = std.meta.arm(mut b, at, body)
+        if is_async { job_arms.push(arm) } else { arms.push(arm) }
     }
     let bad_id = std.meta.local(mut b, "bp_id")
     let bad = std.meta.push_expr(mut b, .Fail { value: quote { $unknown($bad_id) } })
     arms.push(std.meta.arm(mut b, std.meta.bind_pat(mut b, "bp_id"), bad))
+    job_arms.push(arms[arms.len() - 1])
     let routed = quote { match $dispatch_id($env, $info_p)? { ..$arms } }
-    let dispatch = quote { try { $routed } catch { bp_err => $throw_fn($env, bp_err) } }
+    let called = quote { try { $routed } catch { bp_err => $throw_fn($env, bp_err) } }
+    let job = quote { match $job_op($info_p)? { ..$job_arms } }
+    let ran = quote { try { $job } catch { bp_err => $job_failed($info_p, bp_err) } }
+    // See c/trampoline.c: env 0 runs an async job, info 0 settles one.
+    let dispatch = quote { if $env == 0 { $ran } else { if $info_p == 0 { $settle($env) } else { $called } } }
 
     let list = quote { [..$op_exprs] }
     let ops_def = std.meta.emitted_def(1)

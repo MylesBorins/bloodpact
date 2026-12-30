@@ -49,7 +49,7 @@ export interface Size { width: number; height: number }
 export interface BadImage { reason: string }
 /**
  * Reads the size of an encoded image.
- * @throws {BloodError} `my_addon.BadImage` with value `BadImage`
+ * @throws {BloodError<"my_addon.BadImage", BadImage>}
  */
 export declare function size(bytes: Uint8Array): Size;
 ```
@@ -82,11 +82,11 @@ Blood traits are pure, so `Data` cannot call Node. It converts between Blood typ
 | `Data` enum | Tagged union on `$` | Fieldless variants are strings; positional fields are `_0`, `_1` |
 | `bloodpact.Value` | `unknown` | Escape hatch |
 
-Operation and parameter names convert from `snake_case` to `camelCase`. A name collision or a JavaScript reserved word is a build error.
+Operation and parameter names convert from `snake_case` to `camelCase`. Names that collide after conversion and JavaScript reserved words are build errors.
 
 ### Errors
 
-Bad arguments throw `TypeError` naming the parameter, such as `width: expected number, got string`. A declared failure throws an `Error` with `name: "BloodError"`, `type` (the full Blood name), and `value` (the converted payload). A string `message` field becomes the error's message. A failure is a struct or enum that derives `Data`. `bloodpact.Error` keeps its current behavior.
+Bad arguments throw `TypeError` naming the parameter, such as `width: expected number, got string`. A declared failure throws an `Error` with `name: "BloodError"`, `type` (the full Blood name), and `value` (the converted payload). A string `message` field becomes the error's message. A failure is a struct or enum that derives `Data`. `bloodpact.Error` throws a plain `Error` or `TypeError`. A crash in Blood code throws an `Error` with `code: "ERR_BLOOD_TRAP"`. Async operations reject with the same errors. The declarations export `BloodError<Type, Value>`.
 
 ### CLI
 
@@ -100,8 +100,7 @@ Bad arguments throw `TypeError` naming the parameter, such as `width: expected n
 
 1. **Spike (done).** `image.blood` runs on the derive as an external package: six operations, structs, optional arguments, byte buffers, declared failures, and generated types. Covers `bool`, `str`, `f64`, `u8`, `u32`, `i32`, `Vec`, and `Option`.
 2. **Sync exports (done).** The full mapping, build-time checks, and the `new` template. `pkg/core` and `image.blood` both use it.
-3. **Async.** `@bloodpact.async` on an operation returns a `Promise` and runs on the libuv pool with any `Data` input and output, replacing the `i64`-only path.
-4. **Shared services.** Let one service run natively in Node, in Wasm, or on a server. Depends on the design of Blood's JS backend.
+3. **Async (done).** `@bloodpact.async` on an operation returns a `Promise` and runs on the libuv pool with any `Data` type except `bloodpact.Value`. It needs no extra entry points. `spawn_async_i64` stays for addons that register exports by hand.
 
 ## Acceptance for phase 2
 
@@ -113,13 +112,13 @@ Bad arguments throw `TypeError` naming the parameter, such as `width: expected n
 
 ## Limits
 
-* Tested on Blood 0.0.26 only. `std.meta` can change between releases, so pin a minimum version.
+* Needs Blood 0.0.26, which the CLI checks. `std.meta` can change between releases.
 * Consumers need only the existing `allow_ffi: true` on the bloodpact dependency.
 * Maps, tuples, recursive types, refined types, and nested `Option`s are build errors.
 * A struct or enum missing `@derive(bloodpact.Data)` is reported by the Blood compiler, which names the type but not the parameter.
 * Two types with the same short name fail when the addon loads, which `bloodpact build --esm` does.
 
-## Open questions
+## Decisions
 
-1. **`bigint` for 64-bit integers?** Recommended: it is exact. The cost is that callers write `2n`, so authors should use `u32` or `f64` where they fit.
-2. **Match the JS backend's shapes?** Recommended: use its `$` enum tag and `BloodError` fields so callers can switch targets. Its format is unreleased and may change.
+* **64-bit integers are `bigint`.** It is exact. Callers write `2n`, so authors should use `u32` or `f64` where they fit.
+* **Enums are tagged with `$`.** TypeScript narrows on it, and it cannot clash with a field because Blood names cannot contain `$`.
