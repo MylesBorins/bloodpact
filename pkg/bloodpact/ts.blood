@@ -1,0 +1,226 @@
+namespace bloodpact
+
+/// Global types the declarations use, which an addon's own types must not replace.
+priv const TS_GLOBALS: str = " Error Promise Uint8Array Buffer BloodError "
+
+/// The declarations being written. An `input` type comes from JavaScript, so its defaulted fields
+/// are optional; an output always has them.
+priv struct Ts {
+    out: str
+    /// The name of the type at each of `paths`.
+    names: Vec<str>
+    paths: Vec<str>
+    written: Vec<str>
+    /// Paths of the types that functions return or throw.
+    outputs: Vec<str>
+}
+
+/// Whether `shape` looks different to a caller passing it than to one receiving it.
+priv fn varies(shape: Shape) -> bool {
+    match shape {
+        .Bytes => true
+        .List { of } | .Opt { of } => varies(of.view())
+        .Tuple { items } => { for i in items { if varies(i) { return true } }; false }
+        .Record { fields, .. } => { for f in fields { if f.has_default || varies(f.shape) { return true } }; false }
+        .Union { cases, .. } => {
+            for c in cases { for f in c.fields { if varies(f.shape) { return true } } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// `image.Error` to `ImageError`.
+priv fn qualified(path: str) -> str {
+    let out = ""
+    for part in std.text.split(path, ".") {
+        let first = true
+        for c in bloodpact.internal.camel(part).chars() {
+            if first { push_ascii(mut out, code_of(c), true) } else { out.push_char(c) }
+            first = false
+        }
+    }
+    out
+}
+
+/// Names every struct and enum in `shape`. A name already in use gets its namespace in front.
+priv fn assign_names(mut ts: Ts, shape: Shape) fails { Error } {
+    match shape {
+        .List { of } | .Opt { of } => assign_names(mut ts, of.view())?
+        .Tuple { items } => { for i in items { assign_names(mut ts, i)? } }
+        .Record { name, path, fields, .. } => {
+            assign_name(mut ts, name, path)?
+            for f in fields { assign_names(mut ts, f.shape)? }
+        }
+        .Union { name, path, cases, .. } => {
+            assign_name(mut ts, name, path)?
+            for c in cases { for f in c.fields { assign_names(mut ts, f.shape)? } }
+        }
+        _ => ()
+    }
+}
+
+priv fn assign_name(mut ts: Ts, name: str, path: str) fails { Error } {
+    if ts.paths.contains(path) { return }
+    let taken = ts.names.contains(name) || TS_GLOBALS.contains(" $name ")
+    let chosen = if taken { qualified(path) } else { name.clone() }
+    if ts.names.contains(chosen) { fail Error.message("two types would both be `$chosen` in TypeScript; rename `$path`") }
+    ts.names.push(chosen)
+    ts.paths.push(path.clone())
+}
+
+priv fn ts_name(ts: Ts, shape: Shape, path: str, input: bool) -> str {
+    let name = for i in 0..ts.paths.len() { if ts.paths[i] == path { break ts.names[i].clone() } } else { path.clone() }
+    if input && ts.outputs.contains(path) && varies(shape) { if ts.names.contains("${name}Input") { "${name}Argument" } else { "${name}Input" } } else { name }
+}
+
+priv fn ts_type(ts: Ts, shape: Shape, input: bool) -> str {
+    match shape {
+        .Void => "void"
+        .Bool => "boolean"
+        .Float | .Int { .. } => "number"
+        .Big { .. } => "bigint"
+        .Any => "unknown"
+        .Str => "string"
+        .Bytes => if input { "Uint8Array" } else { "Buffer" }
+        .List { of } => {
+            let item = ts_type(ts, of.view(), input)
+            if of.view() is .Opt { .. } { "($item)[]" } else { "$item[]" }
+        }
+        .Opt { of } => "${ts_type(ts, of.view(), input)} | undefined"
+        .Tuple { items } => "[${std.text.join([ts_type(ts, i, input) for i in items], ", ")}]"
+        .Record { path, .. } | .Union { path, .. } => ts_name(ts, shape, path, input)
+    }
+}
+
+priv fn ts_slot(ts: Ts, s: Slot, optional: bool, input: bool) -> str {
+    if optional && s.shape is .Opt { of } { return "${s.name}?: ${ts_type(ts, of.view(), input)}" }
+    let mark = if optional && input && s.has_default { "?" } else { "" }
+    "${s.name}$mark: ${ts_type(ts, s.shape, input)}"
+}
+
+/// A parameter. An options object whose fields can all be omitted can be omitted itself.
+priv fn ts_param(ts: Ts, p: Slot, trailing: bool) -> str {
+    if trailing && all_optional(p.shape) { return "${p.name}?: ${ts_type(ts, p.shape, true)}" }
+    ts_slot(ts, p, trailing, true)
+}
+
+priv fn ts_doc(mut ts: Ts, indent: str, notes: Vec<str>) {
+    if notes.is_empty() { return }
+    if notes.len() == 1 { ts.out.push("$indent/** ${std.text.replace(notes[0], "*/", "*\\/")} */\n"); return }
+    ts.out.push("$indent/**\n")
+    for n in notes { ts.out.push("$indent * ${std.text.replace(n, "*/", "*\\/")}\n") }
+    ts.out.push("$indent */\n")
+}
+
+priv fn doc_lines(doc: str) -> Vec<str> {
+    if doc.trim().is_empty() { return [] }
+    [line.trim().clone() for line in doc.lines()]
+}
+
+priv fn mark_outputs(mut ts: Ts, shape: Shape) {
+    match shape {
+        .List { of } | .Opt { of } => mark_outputs(mut ts, of.view())
+        .Tuple { items } => { for i in items { mark_outputs(mut ts, i) } }
+        .Record { path, fields, .. } => {
+            ts.outputs.push(path.clone())
+            for f in fields { mark_outputs(mut ts, f.shape) }
+        }
+        .Union { path, cases, .. } => {
+            ts.outputs.push(path.clone())
+            for c in cases { for f in c.fields { mark_outputs(mut ts, f.shape) } }
+        }
+        _ => ()
+    }
+}
+
+/// Writes the named types `shape` uses.
+priv fn ts_named(mut ts: Ts, shape: Shape, input: bool) {
+    match shape {
+        .List { of } | .Opt { of } => ts_named(mut ts, of.view(), input)
+        .Tuple { items } => { for i in items { ts_named(mut ts, i, input) } }
+        .Record { path, doc, fields, .. } => {
+            let shown = ts_name(ts, shape, path, input)
+            if ts.written.contains(shown) { return }
+            ts.written.push(shown.clone())
+            for f in fields { ts_named(mut ts, f.shape, input) }
+            ts_doc(mut ts, "", doc_lines(doc))
+            ts.out.push("export interface $shown {\n")
+            for f in fields {
+                ts_doc(mut ts, "  ", doc_lines(f.doc))
+                let line = ts_slot(ts, f, true, input)
+                ts.out.push("  $line;\n")
+            }
+            ts.out.push("}\n")
+        }
+        .Union { path, doc, cases, .. } => {
+            let shown = ts_name(ts, shape, path, input)
+            if ts.written.contains(shown) { return }
+            ts.written.push(shown.clone())
+            let arms: Vec<str> = []
+            for c in cases {
+                for f in c.fields { ts_named(mut ts, f.shape, input) }
+                if c.fields.is_empty() { arms.push("\"${c.name}\""); continue }
+                let slots = [ts_slot(ts, f, true, input) for f in c.fields]
+                arms.push("{ $$: \"${c.name}\"; ${std.text.join(slots, "; ")} }")
+            }
+            ts_doc(mut ts, "", doc_lines(doc))
+            ts.out.push("export type $shown = ${if arms.is_empty() { "never" } else { std.text.join(arms, " | ") }};\n")
+        }
+        _ => ()
+    }
+}
+
+/// The type of every `code` a failure can have.
+priv fn code_type(f: Failure) -> str {
+    match f.shape {
+        .Union { cases, .. } => if cases.is_empty() { "never" } else { std.text.join(["\"${c.name}\"" for c in cases], " | ") }
+        .Record { name, .. } => "\"${bloodpact.internal.variant_name(name)}\""
+        _ => "string"
+    }
+}
+
+/// TypeScript declarations for `ops`.
+pub fn dts(ops: Vec<Op>) -> str fails { Error } {
+    let ts = Ts { out: "", names: [], paths: [], written: [], outputs: [] }
+    for op in ops {
+        for p in op.params { assign_names(mut ts, p.shape)? }
+        assign_names(mut ts, op.result)?
+        for f in op.fails { assign_names(mut ts, f.shape)? }
+        mark_outputs(mut ts, op.result)
+        for f in op.fails { mark_outputs(mut ts, f.shape) }
+    }
+    if for op in ops { if !op.fails.is_empty() { break true } } else { false } {
+        ts.out.push("/** A failure an exported function declares. */\n")
+        ts.out.push("export interface BloodError<Type extends string = string, Code extends string = string, Value = unknown> extends Error {\n")
+        ts.out.push("  name: \"BloodError\";\n  /** The Blood type of the failure. */\n  type: Type;\n  /** Which failure it is, such as `\"notFound\"`. */\n  code: Code;\n  value: Value;\n}\n")
+    }
+    for op in ops {
+        for p in op.params { ts_named(mut ts, p.shape, true) }
+        ts_named(mut ts, op.result, false)
+        for f in op.fails { ts_named(mut ts, f.shape, false) }
+    }
+    for op in ops {
+        let notes = doc_lines(op.doc)
+        for f in op.fails { notes.push("@throws {BloodError<\"${f.path}\", ${code_type(f)}, ${ts_type(ts, f.shape, false)}>}") }
+        ts_doc(mut ts, "", notes)
+        // Only trailing optional parameters can be omitted.
+        let required: u64 = 0
+        for i in 0..op.params.len() {
+            if !(op.params[i].shape is .Opt { .. }) && !all_optional(op.params[i].shape) { required = i + 1 }
+        }
+        let params: Vec<str> = []
+        for i in 0..op.params.len() {
+            params.push(ts_param(ts, op.params[i], i >= required))
+        }
+        let result = ts_type(ts, op.result, false)
+        if op.is_async { result = "Promise<$result>" }
+        ts.out.push("export declare function ${op.name}(${std.text.join(params, ", ")}): $result;\n")
+    }
+    ts.out.push("declare const $$addon: {\n")
+    for op in ops { ts.out.push("  ${op.name}: typeof ${op.name};\n") }
+    ts.out.push("};\nexport default $$addon;\n")
+    let head = "// Generated by bloodpact\n"
+    if ts.out.contains("Buffer") { head.push("import type { Buffer } from \"node:buffer\";\n") }
+    head.concat(ts.out)
+}

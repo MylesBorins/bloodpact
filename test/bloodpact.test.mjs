@@ -1,21 +1,19 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 
 const core = createRequire(import.meta.url)("../.bloodpact/core.node");
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 describe("bloodpact self-hosted core addon", () => {
-  it("returns a string from Blood", () => {
-    assert.equal(core.ping(), "pong from bloodpact core!");
-  });
-
   it("parses package.blood manifests into JS objects", () => {
     const manifestSrc = readFileSync(join(ROOT, "pkg", "core", "package.blood"), "utf8");
     const parsed = core.parseManifest(manifestSrc);
@@ -26,20 +24,11 @@ describe("bloodpact self-hosted core addon", () => {
     });
   });
 
-  it("scans export_fn registrations into JS string arrays", () => {
-    const src = 'm.export_fn("ping", 0)?\n// m.export_fn("old", 1)?\nm.export_fn("parseManifest", 1)?\n';
-    assert.deepEqual(core.scanExports(src), ["ping", "parseManifest"]);
-  });
-
-  it("generates ESM wrapper and TypeScript declarations", () => {
+  it("generates an ESM wrapper", () => {
     const mjs = core.generateEsmWrapper("./core.node", ["ping", "parseManifest"]);
     assert.match(mjs, /createRequire\(import\.meta\.url\)\("\.\/core\.node"\)/);
     assert.match(mjs, /export \{ \$ping as ping, \$parseManifest as parseManifest \};/);
     assert.match(mjs, /export default addon;/);
-
-    const dts = core.generateDts(["ping", "parseManifest"]);
-    assert.match(dts, /export declare function ping\(/);
-    assert.match(dts, /export declare function parseManifest\(/);
   });
 
   it("generates platform-aware loader, platform package.json, and CI/Release workflows", () => {
@@ -49,14 +38,18 @@ describe("bloodpact self-hosted core addon", () => {
     assert.match(loader, /export \{ \$greet as greet, \$add as add \};/);
 
     const macPkg = JSON.parse(
-      core.generatePlatformPkgJson("@acme/demo-darwin-arm64", "1.2.3", "demo.darwin-arm64.node", "darwin-arm64", "MIT", ""),
+      core.generatePlatformPkgJson({
+        pkgName: "@acme/demo-darwin-arm64", version: "1.2.3", binaryFile: "demo.darwin-arm64.node", triple: "darwin-arm64", license: "MIT", repoUrl: "",
+      }),
     );
     assert.deepEqual(macPkg.os, ["darwin"]);
     assert.deepEqual(macPkg.cpu, ["arm64"]);
     assert.equal(macPkg.libc, undefined);
 
     const linPkg = JSON.parse(
-      core.generatePlatformPkgJson("@acme/demo-linux-x64-gnu", "1.2.3", "demo.linux-x64-gnu.node", "linux-x64-gnu", "MIT", ""),
+      core.generatePlatformPkgJson({
+        pkgName: "@acme/demo-linux-x64-gnu", version: "1.2.3", binaryFile: "demo.linux-x64-gnu.node", triple: "linux-x64-gnu", license: "MIT", repoUrl: "",
+      }),
     );
     assert.deepEqual(linPkg.os, ["linux"]);
     assert.deepEqual(linPkg.cpu, ["x64"]);
@@ -67,81 +60,29 @@ describe("bloodpact self-hosted core addon", () => {
   });
 });
 
-describe("bloodpact N-API type conversions & error handling", () => {
-  it("handles i64 and f64 arithmetic", () => {
-    assert.equal(core.addI64(20, 22), 42);
-    assert.equal(core.addI64(-100, 42), -58);
-    assert.equal(core.addF64(1.5, 2.25), 3.75);
+describe("exported functions", () => {
+  let types, dir;
+  before(async () => {
+    dir = join(mkdtempSync(join(tmpdir(), "bloodpact-types-")), "types");
+    scaffold(dir, `namespace types\n\n${read("fixtures", "types.blood")}`);
+    const manifest = join(dir, "package.blood");
+    writeFileSync(manifest, readFileSync(manifest, "utf8").replace("deps: [", 'deps: [\n        Dep { name: "image", source: .Blood }'));
+    runIn(dir, CLI, "build");
+    types = await import(pathToFileURL(join(dir, "index.mjs")));
   });
+  after(() => rmSync(dirname(dir), { recursive: true, force: true }));
 
-  it("handles booleans", () => {
-    assert.equal(core.negateBool(true), false);
-    assert.equal(core.negateBool(false), true);
-  });
-
-  it("round-trips UTF-8 strings including Unicode and empty strings", () => {
-    const parsed = core.parseManifest('Package {\n  name: "héllo-🩸"\n  version: "1.0.0"\n}\n');
-    assert.equal(parsed.name, "héllo-🩸");
-    assert.deepEqual(core.scanExports(""), []);
-  });
-
-  it("round-trips Node Buffers cleanly", () => {
-    const input = Buffer.from([1, 2, 3, 4, 255]);
-    const reversed = core.reverseBuffer(input);
-    assert.ok(Buffer.isBuffer(reversed));
-    assert.deepEqual([...reversed], [255, 4, 3, 2, 1]);
-
-    const empty = core.reverseBuffer(Buffer.alloc(0));
-    assert.ok(Buffer.isBuffer(empty));
-    assert.equal(empty.length, 0);
-  });
-
-  it("throws JS Error from Blood JsError.error", () => {
-    assert.throws(() => core.failWithError("boom from blood"), {
-      name: "Error",
-      message: "boom from blood",
-    });
-  });
-
-  it("throws JS TypeError on missing or wrong-typed arguments", () => {
-    assert.throws(() => core.addI64(1), { name: "TypeError" });
-    assert.throws(() => core.addI64("not a number", 2), { name: "TypeError" });
-    assert.throws(() => core.negateBool(123), { name: "TypeError" });
-    assert.throws(() => core.reverseBuffer("not a buffer"), { name: "TypeError" });
-  });
-
-  it("manages owned native Blood structs via External handles", () => {
-    const counter = core.counterNew(10);
-    assert.equal(core.counterAdd(counter, 5), 15);
-    assert.equal(core.counterAdd(counter, 27), 42);
-    assert.equal(core.counterDrop(counter), true);
-    assert.equal(core.counterDrop(counter), false);
-    assert.throws(() => core.counterAdd(counter, 1), {
-      name: "Error",
-      message: "Counter handle has been dropped",
-    });
-  });
-
-  it("runs async Blood work on libuv threadpool and resolves a JS Promise", async () => {
-    const [a, b] = await Promise.all([core.asyncSum(100), core.asyncSum(1000)]);
-    assert.equal(a, 5050);
-    assert.equal(b, 500500);
-    await assert.rejects(core.asyncSum(-1), { message: "Async work crashed" });
-  });
-});
-
-describe("typed exports", () => {
   const scalars = {
     byte: 255, short: 65535, word: 2 ** 32 - 1, tiny: -128, small: -32768, int: -(2 ** 31), single: 0.5,
     big: -(2n ** 63n), huge: 2n ** 64n - 1n,
   };
 
   it("round-trips every number type at its limits", () => {
-    assert.deepEqual(core.echoScalars(scalars), scalars);
+    assert.deepEqual(types.echoScalars(scalars), scalars);
     for (const n of [2n ** 53n - 1n, 2n ** 53n + 1n, 2n ** 63n - 1n, -(2n ** 53n) - 1n]) {
-      assert.equal(core.echoScalars({ ...scalars, big: n }).big, n);
+      assert.equal(types.echoScalars({ ...scalars, big: n }).big, n);
     }
-    assert.equal(core.echoScalars({ ...scalars, huge: 2n ** 53n + 1n }).huge, 2n ** 53n + 1n);
+    assert.equal(types.echoScalars({ ...scalars, huge: 2n ** 53n + 1n }).huge, 2n ** 53n + 1n);
   });
 
   it("rejects numbers outside a type's range", () => {
@@ -150,137 +91,185 @@ describe("typed exports", () => {
       big: 2n ** 63n, huge: -1n,
     };
     for (const [key, value] of Object.entries(bad)) {
-      assert.throws(() => core.echoScalars({ ...scalars, [key]: value }), (err) => {
+      assert.throws(() => types.echoScalars({ ...scalars, [key]: value }), (err) => {
         assert.equal(err.name, "TypeError");
         assert.ok(err.message.startsWith(`value.${key}: `), err.message);
         return true;
       });
     }
-    assert.throws(() => core.echoScalars({ ...scalars, big: 1 }), { message: "value.big: expected bigint, got number" });
+    assert.throws(() => types.echoScalars({ ...scalars, big: 1 }), { message: "value.big: expected bigint, got number" });
   });
 
   it("round-trips enums as strings and tagged objects", () => {
-    for (const shape of ["Dot", { $: "Circle", radius: 1.5 }, { $: "Pair", _0: 3, _1: "x" }, { $: "Pair", _0: 3 }]) {
-      assert.deepEqual(core.echoShape(shape), shape);
+    for (const shape of ["dot", { $: "circle", radius: 1.5 }, { $: "pair", _0: 3, _1: "x" }, { $: "pair", _0: 3 }]) {
+      assert.deepEqual(types.echoShape(shape), shape);
     }
-    for (const bad of ["Circle", { $: "Dot" }, { $: "Nope" }, {}, null, 1]) {
-      assert.throws(() => core.echoShape(bad), {
+    for (const bad of ["circle", { $: "dot" }, { $: "nope" }, {}, null, 1]) {
+      assert.throws(() => types.echoShape(bad), {
         name: "TypeError",
-        message: 'value: expected "Dot" or { $: "Circle" } or { $: "Pair" }',
+        message: 'value: expected "dot" or { $: "circle" } or { $: "pair" }',
       });
     }
-    assert.throws(() => core.echoShape({ $: "Circle" }), { message: "value.radius: expected number, got undefined" });
+    assert.throws(() => types.echoShape({ $: "circle" }), { message: "value.radius: expected number, got undefined" });
   });
 
   it("round-trips nested arrays, bytes, optionals and passed-through values", () => {
     const anyValue = Symbol("same");
-    const out = core.echoNested({
-      shapes: ["Dot", { $: "Circle", radius: 2 }], grid: [[1, 2], []], blobs: [new Uint8Array([1, 2])],
+    const out = types.echoNested({
+      shapes: ["dot", { $: "circle", radius: 2 }], grid: [[1, 2], []], blobs: [new Uint8Array([1, 2])],
       maybe: ["a", undefined, null], anyValue,
     });
-    assert.deepEqual(out.shapes, ["Dot", { $: "Circle", radius: 2 }]);
+    assert.deepEqual(out.shapes, ["dot", { $: "circle", radius: 2 }]);
     assert.deepEqual(out.grid, [[1, 2], []]);
     assert.deepEqual([...out.blobs[0]], [1, 2]);
     assert.deepEqual(out.maybe, ["a", undefined, undefined]);
     assert.equal(out.anyValue, anyValue);
     assert.throws(
-      () => core.echoNested({ shapes: [], grid: [[1], [2, "x"]], blobs: [], maybe: [], anyValue }),
+      () => types.echoNested({ shapes: [], grid: [[1], [2, "x"]], blobs: [], maybe: [], anyValue }),
       { message: "value.grid[1][1]: expected number, got string" },
     );
   });
 
   it("accepts only Uint8Array as bytes", () => {
-    assert.deepEqual([...core.reverseBuffer(new Uint8Array([1, 2, 3]).subarray(1))], [3, 2]);
+    assert.deepEqual([...types.reverse(new Uint8Array([1, 2, 3]).subarray(1))], [3, 2]);
     for (const bad of [new Float64Array(1), new Uint8ClampedArray(1), new DataView(new ArrayBuffer(8)), [1]]) {
-      assert.throws(() => core.reverseBuffer(bad), { name: "TypeError" });
+      assert.throws(() => types.reverse(bad), { name: "TypeError" });
     }
+  });
+
+  it("fills in defaults and checks options", () => {
+    const defaults = { scale: 100, fit: "cover", tags: ["none"] };
+    assert.deepEqual(types.echoOptions(), defaults);
+    assert.deepEqual(types.echoOptions({}), defaults);
+    assert.deepEqual(types.echoOptions({ fit: "fillAll", label: "x" }), { ...defaults, fit: "fillAll", label: "x" });
+    assert.throws(() => types.echoOptions([]), { name: "TypeError", message: "options: expected object, got array" });
+    assert.throws(() => types.echoOptions(null), { message: "options: expected object, got null" });
+    assert.throws(() => types.echoOptions({ scale: null }), { message: "options.scale: expected number, got null" });
+    assert.throws(() => types.echoOptions({ scale: 0 }), { name: "TypeError", message: "options.scale: must satisfy `value > 0`" });
+    assert.throws(() => types.echoOptions({ fit: "Cover" }), { message: 'options.fit: expected "cover" or "fillAll"' });
+    assert.throws(() => types.area(0, 1), { name: "TypeError", message: "width: must satisfy `value > 0`" });
+  });
+
+  it("converts tuples, arrays, slices and generic types", () => {
+    assert.deepEqual(types.echoPairs([[1, "a"], [2, "b"]]), [[1, "a"], [2, "b"]]);
+    assert.throws(() => types.echoPairs([[1]]), { message: "pairs[0]: expected an array of 2, got object" });
+    assert.deepEqual(types.array(), [1, 2, 3]);
+    assert.equal(types.total([1, 2, 3]), 6);
+    assert.deepEqual(types.pageOf(["a"]), { items: ["a"], next: 2 });
+    assert.deepEqual(types.pageOfNumbers([1]), { items: [1] });
+    assert.ok(Buffer.isBuffer(types.reverse(new Uint8Array())));
+  });
+
+  it("uses types from other packages without redeclaring them", () => {
+    const report = types.diffSolid(2);
+    assert.equal(report.exact, 4n);
+    assert.equal(report.histogram.length, 256);
+    assert.throws(() => types.inspect(new Uint8Array([1])), { name: "BloodError", code: "unsupported", type: "image.Error", value: "unsupported" });
+  });
+
+  it("gives functions the host and their own services", async () => {
+    assert.equal(types.home(), process.env.HOME);
+    assert.equal(await types.readText(join(dir, "package.json")), readFileSync(join(dir, "package.json"), "utf8"));
+    const missing = join(dir, "missing");
+    await assert.rejects(types.readText(missing), { code: "ioError", type: "std.sys.IoError", value: { kind: "notFound", path: missing } });
+  });
+
+  it("keeps native state behind handles", () => {
+    const counter = types.counterNew(10);
+    assert.equal(types.counterAdd(counter, 5), 15);
+    assert.equal(types.counterDrop(counter), true);
+    assert.equal(types.counterDrop(counter), false);
+    assert.throws(() => types.counterAdd(counter, 1), { message: "Counter has been dropped" });
+    assert.throws(() => types.counterAdd({}, 1), { name: "TypeError" });
   });
 
   it("throws declared failures as BloodError", () => {
     const caught = (kind) => {
       try {
-        core.failWith(kind);
+        types.failWith(kind);
       } catch (err) {
         assert.ok(err instanceof Error);
-        return { name: err.name, type: err.type, message: err.message, value: err.value };
+        return { name: err.name, code: err.code, type: err.type, message: err.message, value: err.value };
       }
     };
     assert.deepEqual(caught("rejected"), {
-      name: "BloodError", type: "core.Rejected", message: "not allowed", value: { message: "not allowed", code: 7 },
+      name: "BloodError", code: "rejected", type: "types.Rejected", message: "not allowed", value: { message: "not allowed", code: 7 },
     });
     assert.deepEqual(caught("busy"), {
-      name: "BloodError", type: "core.Broken", message: "core.Broken", value: { $: "Busy", retryAfter: 30 },
+      name: "BloodError", code: "tooBusy", type: "types.Broken", message: "Too busy (retryAfter: 30, zone: a)",
+      value: { $: "tooBusy", retryAfter: 30, zone: "a" },
     });
-    assert.equal(caught("other").value, "Offline");
+    assert.deepEqual(caught("offline"), {
+      name: "BloodError", code: "offline", type: "types.Broken", message: "The service is offline.", value: "offline",
+    });
   });
 
   it("throws when Blood code crashes, and keeps working", () => {
-    assert.throws(() => core.addI32(2 ** 31 - 1, 1), (err) => {
+    assert.throws(() => types.total([2 ** 32 - 1, 1]), (err) => {
       assert.equal(err.code, "ERR_BLOOD_TRAP");
       assert.match(err.message, /integer_overflow/);
       return true;
     });
-    assert.equal(core.addI32(1, 2), 3);
+    assert.equal(types.total([1, 2]), 3);
   });
 
   it("keeps error messages that contain NUL", () => {
-    assert.throws(() => core.failWithError("a\0b"), { name: "Error", message: "a\0b" });
+    assert.throws(() => types.failWith("nul"), { name: "Error", message: "a\0b" });
   });
 
   it("passes on exceptions thrown while reading arguments", () => {
     const boom = new RangeError("from a getter");
-    assert.throws(() => core.echoScalars({ get byte() { throw boom; } }), (err) => err === boom);
+    assert.throws(() => types.echoScalars({ get byte() { throw boom; } }), (err) => err === boom);
   });
 
   it("runs async operations off the JS thread with any data type", async () => {
-    const pending = core.sumAsync([1, 2, 3], 10);
+    const pending = types.sum([1, 2, 3], 10);
     assert.ok(pending instanceof Promise);
     assert.equal(await pending, 60);
-    assert.equal(await core.sumAsync([]), 0);
+    assert.equal(await types.sum([]), 0);
     const bytes = new Uint8Array(100_000).fill(7);
-    const shape = { $: "Pair", _0: 1, _1: "x" };
-    const out = await core.echoAsync(scalars, shape, bytes);
+    const shape = { $: "pair", _0: 1, _1: "x" };
+    const out = await types.echoLater(scalars, shape, bytes);
     assert.deepEqual({ value: out.value, shape: out.shape }, { value: scalars, shape });
     assert.deepEqual(new Uint8Array(out.bytes), bytes);
-    const many = await Promise.all(Array.from({ length: 500 }, (_, i) => core.sumAsync([i, 1])));
+    const many = await Promise.all(Array.from({ length: 500 }, (_, i) => types.sum([i, 1])));
     assert.deepEqual(many, Array.from({ length: 500 }, (_, i) => i + 1));
   });
 
   it("keeps the event loop running during async operations", async () => {
     let ticks = 0;
     const timer = setInterval(() => ticks++, 5);
-    await core.spinAsync(200);
+    await types.spin(200);
     clearInterval(timer);
     assert.ok(ticks >= 5, `only ${ticks} ticks`);
   });
 
   it("copies async arguments before returning", async () => {
     const bytes = new Uint8Array([1, 2, 3]);
-    const pending = core.echoAsync(scalars, "Dot", bytes);
+    const pending = types.echoLater(scalars, "dot", bytes);
     bytes.fill(9);
     assert.deepEqual([...(await pending).bytes], [1, 2, 3]);
   });
 
   it("rejects async failures, bad arguments and crashes", async () => {
-    await assert.rejects(core.failAsync("rejected"), {
-      name: "BloodError", type: "core.Rejected", message: "not allowed", value: { message: "not allowed", code: 7 },
+    await assert.rejects(types.failLater("rejected"), {
+      name: "BloodError", code: "rejected", type: "types.Rejected", message: "not allowed", value: { message: "not allowed", code: 7 },
     });
-    await assert.rejects(core.failAsync("busy"), { type: "core.Broken", value: { $: "Busy", retryAfter: 30 } });
-    await assert.rejects(core.failAsync("type"), { name: "TypeError", message: "wrong kind" });
-    await assert.rejects(core.failAsync("other"), { name: "Error", message: "a\0b" });
-    await assert.rejects(core.sumAsync("x"), { name: "TypeError", message: "values: expected array, got string" });
-    await assert.rejects(core.sumAsync([2 ** 32 - 1, 1]), { code: "ERR_BLOOD_TRAP", message: /integer_overflow/ });
-    await assert.rejects(core.nodeAsync(), { message: "`bloodpact.Node` is not available in an async operation" });
+    await assert.rejects(types.failLater("busy"), { code: "tooBusy", value: { $: "tooBusy", retryAfter: 30, zone: "a" } });
+    await assert.rejects(types.failLater("type"), { name: "TypeError", message: "wrong kind" });
+    await assert.rejects(types.failLater("other"), { name: "Error", message: "a\0b" });
+    await assert.rejects(types.sum("x"), { name: "TypeError", message: "values: expected array, got string" });
+    await assert.rejects(types.sum([2 ** 32 - 1, 1]), { code: "ERR_BLOOD_TRAP", message: /integer_overflow/ });
     const boom = new RangeError("from a getter");
-    await assert.rejects(core.echoAsync({ get byte() { throw boom; } }, "Dot", new Uint8Array()), (err) => err === boom);
-    assert.equal(await core.sumAsync([1]), 1);
+    await assert.rejects(types.echoLater({ get byte() { throw boom; } }, "dot", new Uint8Array()), (err) => err === boom);
+    assert.equal(await types.sum([1]), 1);
   });
 
   it("survives a worker thread that exits during async operations", async () => {
-    const addon = JSON.stringify(join(ROOT, ".bloodpact", "core.node"));
-    const source = `const core = require(${addon});
-      for (let i = 0; i < 20; i++) core.spinAsync(20);
-      core.sumAsync([1, 2]).then((n) => require("node:worker_threads").parentPort.postMessage(n));`;
+    const addon = JSON.stringify(join(dir, "types.node"));
+    const source = `const types = require(${addon});
+      for (let i = 0; i < 20; i++) types.spin(20);
+      types.sum([1, 2]).then((n) => require("node:worker_threads").parentPort.postMessage(n));`;
     const script = `const { Worker } = require("node:worker_threads");
       const w = new Worker(${JSON.stringify(source)}, { eval: true });
       setTimeout(() => w.terminate().then(() => console.log("terminated")), 60);`;
@@ -289,59 +278,85 @@ describe("typed exports", () => {
     assert.match(res.stdout, /terminated/);
   });
 
-  it("generates declarations that TypeScript checks", () => {
-    const { dts, exports } = core.__bloodpact;
-    assert.deepEqual(Object.keys(core), exports);
-    const tmp = mkdtempSync(join(tmpdir(), "bloodpact-dts-"));
-    try {
-      writeFileSync(join(tmp, "index.d.mts"), dts);
-      cpSync(join(ROOT, "fixtures", "types.mts"), join(tmp, "types.mts"));
-      const tsc = join(ROOT, "node_modules", "typescript", "bin", "tsc");
-      const args = [tsc, "--noEmit", "--strict", "--module", "nodenext", "--target", "es2022", "types.mts"];
-      const res = spawnSync(process.execPath, args, { cwd: tmp, encoding: "utf8" });
-      assert.equal(res.status, 0, res.stdout + res.stderr);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
+  it("runs in several worker threads at once", async () => {
+    const source = `const types = require(${JSON.stringify(join(dir, "types.node"))});
+      (async () => {
+        let n = 0;
+        for (let i = 0; i < 200; i++) {
+          n += types.total([i]) + (await types.sum([1, 2]));
+          try { types.failWith("busy"); } catch { n++; }
+        }
+        require("node:worker_threads").parentPort.postMessage(n);
+      })();`;
+    const run = async () => (await once(new Worker(source, { eval: true }), "message"))[0];
+    assert.deepEqual(await Promise.all(Array.from({ length: 6 }, run)), Array(6).fill(19900 + 600 + 200));
+  });
+
+  it("frees arguments, results and errors", async () => {
+    // Every case moves 2 GB in all, so a leak of either side is far above the limit.
+    const big = new Uint8Array(1_000_000);
+    const text = "x".repeat(1_000_000);
+    const cases = {
+      result: () => types.reverse(big),
+      badArgument: () => assert.throws(() => types.echoPairs([[1, text], [1]])),
+      failure: () => assert.throws(() => types.readBack(text)),
+      async: () => types.echoLater(scalars, "dot", big),
+    };
+    for (const [name, call] of Object.entries(cases)) {
+      const before = process.memoryUsage().rss;
+      for (let i = 0; i < 2000; i++) {
+        await call();
+        // Node frees buffers and handles between turns of the event loop.
+        if (i % 20 === 0) await new Promise((done) => setImmediate(done));
+      }
+      const grown = (process.memoryUsage().rss - before) / 1e6;
+      assert.ok(grown < 700, `${name} grew by ${grown.toFixed()} MB`);
     }
   });
 
+  it("generates declarations that TypeScript checks", () => {
+    assert.deepEqual(Object.keys(types.default), types.default.__bloodpact.exports);
+    cpSync(join(ROOT, "fixtures", "types.mts"), join(dir, "types.mts"));
+    const tsc = join(ROOT, "node_modules", "typescript", "bin", "tsc");
+    const roots = ["--typeRoots", join(ROOT, "node_modules", "@types"), "--types", "node"];
+    runIn(dir, tsc, "--noEmit", "--strict", "--module", "nodenext", "--target", "es2022", ...roots, "types.mts");
+  });
+
   it("refuses unsupported declarations at build time and names where they are", () => {
-    const tmp = mkdtempSync(join(tmpdir(), "bloodpact-refuse-"));
-    const demoDir = join(tmp, "refuse");
-    const cli = join(ROOT, "bin", "bloodpact.mjs");
-    const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd: demoDir, encoding: "utf8" });
-    try {
-      const made = spawnSync(process.execPath, [cli, "new", demoDir, "--local", join(ROOT, "pkg", "bloodpact")], { encoding: "utf8" });
-      assert.equal(made.status, 0, made.stderr);
-      const lib = readFileSync(join(demoDir, "lib.blood"), "utf8");
-      const cases = [
-        ["@derive(bloodpact.Api) pub service Bad { fn go(when: (u32, u32)) }", /go\.when: this type cannot cross/],
-        ["@derive(bloodpact.Api) pub service Bad { fn go(m: std.Map<str, u32>) }", /go\.m: `.*Map.*` cannot cross/],
-        ["@derive(bloodpact.Api) pub service Bad { fn go() -> (u32, u32) }", /the result of go: this type cannot cross/],
-        ["@derive(bloodpact.Api) pub service Bad { fn go(mut n: u32) }", /go\.n: `mut` parameters/],
-        ["@derive(bloodpact.Api) pub service Bad { fn go_on(); fn goOn() }", /two operations export the name `goOn`/],
-        ["@derive(bloodpact.Api) pub service Bad { fn delete() }", /`delete` is a reserved word/],
-        ["@derive(bloodpact.Api) pub service Bad { fn go(a_b: u32, aB: u32) }", /go\.aB: another name here is also `aB`/],
-        ["@derive(bloodpact.Data) pub struct Twin { a_b: u32, aB: u32 }", /aB: another name here is also `aB`/],
-        ["@derive(bloodpact.Api) pub service Bad { @bloodpact.async fn go(v: Vec<bloodpact.Value>) }", /go\.v: `bloodpact\.Value` cannot be used in an async/],
-        ["@derive(bloodpact.Data) pub struct Tree { kids: Vec<Tree> }", /kids: recursive types cannot cross/],
-        ["@derive(bloodpact.Data) pub struct Twice { v: Option<Option<u32>> }", /v: .*nested `Option`/],
-      ];
-      for (const [source, expected] of cases) {
-        writeFileSync(join(demoDir, "lib.blood"), `${lib}\n${source}\n`);
-        const res = run("check");
+    const cases = [
+      ["Export", "fn go(m: std.Map<str, u32>)", /m: `std\.Map` cannot cross/],
+      ["Export", "fn go(mut n: u32)", /n: `mut` parameters/],
+      ["Export", "fn delete()", /`delete` is a reserved word/],
+      ["Export", "fn go(a_b: u32, aB: u32)", /aB: another name here is also `aB`/],
+      ["Export", "fn go(t: Twin)", /t\.aB: another name here is also `aB`/],
+      ["Export", "fn go(t: Tree)", /recursive types cannot cross/],
+      ["Export", "fn go(v: Option<Option<u32>>)", /v: .*nested `Option`/],
+      ["Export", "fn go(s: Secret)", /s: `refuse\.Secret` has a private field, `key`/],
+      ["Export", "fn go(a: Row)", /a\.cells: use a `Vec` here/],
+      ["Async", "fn go(v: Vec<bloodpact.Value>)", /v: `bloodpact\.Value` cannot be used in an async/],
+      ["Async", "fn go() needs { bloodpact.Node }", /cannot need `bloodpact\.Node`/],
+    ];
+    const shared = `namespace refuse
+pub struct Twin { a_b: u32, aB: u32 }
+pub struct Tree { kids: Vec<Tree> }
+pub struct Secret { priv key: u32 }
+pub struct Row { cells: [u32; 4] }
+`;
+    withAddon("refuse", shared, (dir) => {
+      const check = (source) => {
+        writeFileSync(join(dir, "lib.blood"), source);
+        const res = spawnSync(process.execPath, [CLI, "build"], { cwd: dir, encoding: "utf8" });
         assert.notEqual(res.status, 0, source);
-        assert.match(res.stdout + res.stderr, expected);
-      }
-      const twoNames = lib.replace("    fn add(", "    fn one() -> Item\n    fn two() -> demo_other.Item\n    fn add(")
-        .replace("    fn add(a: i32, b: i32) -> i32 {", "    fn one() -> Item { Item { n: 1 } }\n    fn two() -> demo_other.Item { demo_other.Item { n: 1 } }\n    fn add(a: i32, b: i32) -> i32 {");
-      writeFileSync(join(demoDir, "lib.blood"), `${twoNames}\n@derive(bloodpact.Data)\npub struct Item { n: u32 }\n@derive(bloodpact.Data)\npub struct demo_other.Item { n: u32 }\n`);
-      const built = run("build", "--esm");
-      assert.notEqual(built.status, 0);
-      assert.match(built.stdout + built.stderr, /would both be the TypeScript type `Item`/);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
+        assert.ok(!existsSync(join(dir, "bloodpact_entry.blood")), "a failed build must remove its entry file");
+        return res.stdout + res.stderr;
+      };
+      for (const [derive, fn, expected] of cases) assert.match(check(`${shared}@derive(bloodpact.${derive})\npub ${fn} {}\n`), expected);
+      assert.match(check(shared), /exports nothing/);
+      assert.match(check(`${shared}@derive(bloodpact.Export)\npriv fn go() {}\n`), /'refuse\.go' must be pub/);
+      const twice = "@derive(bloodpact.Export)\npub fn go_on() {}\n@derive(bloodpact.Export)\npub fn goOn() {}\n";
+      assert.match(check(shared + twice), /both export `goOn`/);
+      assert.match(check(`${shared}pub fn go( {`), /Could not read 'refuse':\n.*syntax_error/);
+    });
   });
 });
 
@@ -349,56 +364,137 @@ const CLI = join(ROOT, "bin", "bloodpact.mjs");
 const read = (...path) => readFileSync(join(ROOT, ...path), "utf8");
 const bloodBlocks = (markdown) => [...markdown.matchAll(/```blood\n(.*?)```/gs)].map((m) => m[1]);
 
-/** Scaffolds an addon with a new `lib.blood` and passes `run`, a CLI runner, to `check`. */
+function runIn(cwd, ...args) {
+  const res = spawnSync(process.execPath, args, { cwd, encoding: "utf8" });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  return res.stdout;
+}
+
+/** Scaffolds an addon in `dir` with a new `lib.blood`. */
+function scaffold(dir, lib) {
+  runIn(ROOT, CLI, "new", dir, "--local", join(ROOT, "pkg", "bloodpact"));
+  writeFileSync(join(dir, "lib.blood"), lib);
+}
+
+/** Scaffolds an addon in a temporary directory and passes `run`, a CLI runner, to `check`. */
 function withAddon(name, lib, check) {
   const tmp = mkdtempSync(join(tmpdir(), "bloodpact-addon-"));
   const dir = join(tmp, name);
   try {
-    const made = spawnSync(process.execPath, [CLI, "new", dir, "--local", join(ROOT, "pkg", "bloodpact")], { encoding: "utf8" });
-    assert.equal(made.status, 0, made.stderr);
-    writeFileSync(join(dir, "lib.blood"), lib);
-    const run = (...args) => {
-      const res = spawnSync(process.execPath, args, { cwd: dir, encoding: "utf8" });
-      assert.equal(res.status, 0, res.stdout + res.stderr);
-      return res.stdout;
-    };
-    check(dir, run);
+    scaffold(dir, lib);
+    check(dir, (...args) => runIn(dir, ...args));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 }
 
-const entryPoints = (service, layers) => `
-@c_fn("bloodpact_dispatch")
-pub fn dispatch(env: u64, info: u64) -> u64 {
-    ${layers}
-}
+describe("addons with more than one file or package", () => {
+  it("exports from every file, names clashing types apart, and uses a dependency's services", () => {
+    const lib = `namespace multi
+pub struct Item { id: u32 = 1, note: str = "none" }
+pub struct ItemInput { id: u32 }
+pub struct Counter { count: u32 }
+pub enum Choice<T> { Nothing, Picked { value: T, weight: u32 = 5 } }
 
-@export("napi_register_module_v1")
-pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
-    provide { bloodpact.sys.Napi } { ${service}.Node.register(env, exports) }
-}
+@derive(bloodpact.Export)
+pub fn item(value: Item) -> Item { value.clone() }
+@derive(bloodpact.Export)
+pub fn item_input(value: ItemInput) -> ItemInput { value.clone() }
+@derive(bloodpact.Export)
+pub fn Counter.next(c: Counter) -> Counter { Counter { count: c.count + 1 } }
+@derive(bloodpact.Export)
+pub fn choose(value: Choice<str>) -> Choice<str> { value.clone() }
+@derive(bloodpact.Export)
+pub fn setting() -> str needs { helper.Setting } { helper.Setting.value() }
+@derive(bloodpact.Async)
+pub fn setting_later() -> str needs { helper.Setting } { helper.Setting.value() }
 `;
+    withAddon("multi", lib, (dir, run) => {
+      mkdirSync(join(dir, "deep", "er"), { recursive: true });
+      writeFileSync(join(dir, "deep", "er", "more.blood"), `namespace multi.deep
+pub struct Item { name: str }
+@derive(bloodpact.Export)
+pub fn named(name: str) -> Item { Item { name: name.clone() } }
+`);
+      mkdirSync(join(dir, "vendor", "helper"));
+      writeFileSync(join(dir, "vendor", "helper", "package.blood"), 'Package { name: "helper" }\n');
+      writeFileSync(join(dir, "vendor", "helper", "lib.blood"), `namespace helper
+pub service Source default Source.FromEnv { fn read() -> str }
+pub layer Source.FromEnv: Source needs { std.sys.Env } {
+    fn read() -> str { std.sys.Env.var("BLOODPACT_SETTING") ?? "unset" }
+}
+pub service Setting { fn value() -> str }
+priv fn load() -> str needs { Source } { Source.read() }
+pub layer Setting.Live: Setting needs { Source } {
+    let read_once: str = load()
+    fn value() -> str { read_once.clone() }
+}
+`);
+      const edit = (file, from, to) => {
+        const path = join(dir, file);
+        const before = readFileSync(path, "utf8");
+        assert.ok(before.includes(from), before);
+        writeFileSync(path, before.replace(from, to));
+      };
+      edit("workspace.blood", '"vendor/bloodpact"', '"vendor/bloodpact", "vendor/helper"');
+      edit("package.blood", "deps: [", 'deps: [\n        Dep { name: "helper", source: .Path { path: "vendor/helper" } }');
 
-describe("addons that register exports by hand", () => {
-  it("still build and run, including the documented async example", () => {
-    const asyncExample = bloodBlocks(read("skills", "bloodpact", "references", "api.md")).at(-1);
-    assert.match(asyncExample, /spawn_async_i64/);
-    withAddon("manual", `namespace manual\n\n${read("fixtures", "manual.blood")}\n${asyncExample}`, (dir, run) => {
-      run(CLI, "build", "--esm");
-      assert.match(readFileSync(join(dir, "index.d.ts"), "utf8"), /function greet\(\.\.\.args: unknown\[\]\): unknown;/);
+      run(CLI, "build");
       const out = run("--input-type=module", "-e", `
-        import { greet, add, describe, reverse, asyncSum } from "./index.mjs";
-        const thrown = (fn) => { try { fn(); } catch (e) { return [e.name, e.code ?? null]; } };
+        import * as m from "./index.mjs";
+        const settings = [m.setting()];
+        process.env.BLOODPACT_SETTING = "on";
+        settings.push(m.setting(), await m.settingLater());
         console.log(JSON.stringify([
-          greet("Node"), add(20, 22), describe(["a", "b"]), describe([], 1).extra, [...reverse(Buffer.from([1, 2, 3]))],
-          await asyncSum(100), thrown(() => greet(1)), thrown(() => add(1)),
-          thrown(() => add(9223372036854774784, 9223372036854774784)), add(1, 2),
+          m.item(), m.item({ note: "x" }), m.itemInput({ id: 3 }), m.next({ count: 1 }), m.named("a"),
+          m.choose("nothing"), m.choose({ $: "picked", value: "v", weight: 2 }), settings,
         ]));`);
+      // The setting changes because layers are created for each call.
       assert.deepEqual(JSON.parse(out), [
-        "Hello, Node!", 42, { count: 2, names: ["a", "b"], extra: false }, true, [3, 2, 1],
-        5050, ["TypeError", null], ["TypeError", null], ["Error", "ERR_BLOOD_TRAP"], 3,
+        { id: 1, note: "none" }, { id: 1, note: "x" }, { id: 3 }, { count: 2 }, { name: "a" },
+        "nothing", { $: "picked", value: "v", weight: 2 }, ["unset", "on", "on"],
       ]);
+      const dts = readFileSync(join(dir, "index.d.mts"), "utf8");
+      const names = [...dts.matchAll(/^export (?:interface|type) (\w+)/gm)].map((m) => m[1]);
+      assert.equal(new Set(names).size, names.length, names.join());
+      writeFileSync(join(dir, "use.mts"), `import { item, itemInput, named, choose } from "./index.mjs";
+const note: string = item({ id: 2 }).note;
+const id: number = itemInput({ id: 1 }).id;
+const name: string = named("a").name;
+choose({ $: "picked", value: "v", weight: 1 });
+// @ts-expect-error id is required here
+itemInput({});
+void [note, id, name];
+`);
+      run(join(ROOT, "node_modules", "typescript", "bin", "tsc"), "--noEmit", "--strict", "--module", "nodenext", "--target", "es2022", "use.mts");
+    });
+  });
+
+  it("provides every host service", () => {
+    const services = ["Clock", "Dns", "Env", "Fs", "Net", "Poll", "Process", "Random", "Signals", "Stdio", "TlsRoots", "Tty", "Unix"];
+    const lib = `namespace host
+@derive(bloodpact.Export)
+pub fn touch() -> bool needs { ${services.map((s) => `std.sys.${s}`).join(", ")} } { std.sys.Clock.now() > 0 }
+`;
+    withAddon("host", lib, (_dir, run) => {
+      run(CLI, "build");
+      assert.equal(run("-p", 'require("./host.node").touch()'), "true\n");
+    });
+  });
+
+  it("explains a layer it cannot provide", () => {
+    const lib = `namespace nolayer
+pub service Db { fn n() -> u32 }
+@derive(bloodpact.Export)
+pub fn count() -> u32 needs { Db } { Db.n() }
+`;
+    withAddon("nolayer", lib, (dir) => {
+      const res = spawnSync(process.execPath, [CLI, "build"], { cwd: dir, encoding: "utf8" });
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /'nolayer\.count' needs 'Db', but there is no layer 'nolayer\.Db\.Live'/);
+      writeFileSync(join(dir, "lib.blood"), `${lib}pub layer Db.Live(size: u32): Db { fn n() -> u32 { size } }\n`);
+      const params = spawnSync(process.execPath, [CLI, "build"], { cwd: dir, encoding: "utf8" });
+      assert.match(params.stderr, /its layer 'nolayer\.Db\.Live' takes parameters/);
     });
   });
 });
@@ -407,21 +503,15 @@ describe("documentation", () => {
   it("has a skill example that works with bloodpact fetched from Git, as in a real project", () => {
     const example = bloodBlocks(read("skills", "bloodpact", "SKILL.md"))[0].replace("namespace my_addon", "namespace fetched");
     const extra = `
-@derive(bloodpact.Data)
 pub struct Halved { value: u32, label: Option<str> }
-@derive(bloodpact.Data)
 pub enum Refused { Odd { value: u32 } }
+@derive(bloodpact.Async)
+pub fn halve(n: u32) -> Halved fails { Refused } {
+    if n % 2 == 1 { fail Refused.Odd { value: n } }
+    Halved { value: n / 2, label: .None }
+}
 `;
-    const lib = example
-      .replace("    fn add(a: i32, b: i32) -> i32\n", "    fn add(a: i32, b: i32) -> i32\n    @bloodpact.async fn halve(n: u32) -> Halved fails { Refused }\n")
-      .replace("{ a + b }\n", `{ a + b }
-    fn halve(n: u32) -> Halved fails { Refused } {
-        if n % 2 == 1 { fail Refused.Odd { value: n } }
-        Halved { value: n / 2, label: .None }
-    }
-`);
-    assert.match(lib, /fn halve\(n: u32\) -> Halved fails \{ Refused \} \{/);
-    withAddon("fetched", lib + extra, (dir, run) => {
+    withAddon("fetched", example + extra, (dir, run) => {
       const repo = join(dir, "..", "repo");
       cpSync(join(ROOT, "pkg", "bloodpact"), join(repo, "pkg", "bloodpact"), { recursive: true });
       const git = (...args) => {
@@ -442,13 +532,13 @@ pub enum Refused { Odd { value: u32 } }
       rmSync(join(dir, "workspace.blood"));
       rmSync(join(dir, "package.lock"), { force: true });
 
-      run(CLI, "build", "--esm");
+      run(CLI, "build");
       const out = run("--input-type=module", "-e", `
         import { greet, add, halve } from "./index.mjs";
         const err = await halve(3).catch((e) => e);
         console.log(JSON.stringify([greet("Git"), add(1, 2), await halve(8), err.name, err.type, err.value]));`);
       assert.deepEqual(JSON.parse(out), [
-        "Hello from Blood, Git!", 3, { value: 4 }, "BloodError", "fetched.Refused", { $: "Odd", value: 3 },
+        "Hello from Blood, Git!", 3, { value: 4 }, "BloodError", "fetched.Refused", { $: "odd", value: 3 },
       ]);
     });
   });
@@ -461,10 +551,10 @@ pub enum Refused { Odd { value: u32 } }
   });
 
   it("has a native state example that works", () => {
-    const [provide, state] = bloodBlocks(read("skills", "bloodpact", "references", "api.md"));
-    const lib = `namespace state\n\n${state}${entryPoints("Counters", provide.trim().replaceAll("Addon.", "Counters."))}`;
+    const [state] = bloodBlocks(read("skills", "bloodpact", "references", "api.md"));
+    const lib = `namespace state\n\n${state}`;
     withAddon("state", lib, (_dir, run) => {
-      run(CLI, "build", "--esm");
+      run(CLI, "build");
       const out = run("--input-type=module", "-e", `
         import * as m from "./index.mjs";
         const c = m.create(10);
@@ -479,7 +569,7 @@ pub enum Refused { Odd { value: u32 } }
     const readme = read("README.md");
     const commands = [...cli.matchAll(/cmd === "([a-z-]+)"/g)].map((m) => m[1]);
     const options = [...cli.matchAll(/arg === "(--[a-z-]+)"/g)].map((m) => m[1]);
-    assert.ok(commands.length >= 8 && options.length >= 9);
+    assert.ok(commands.length >= 8 && options.length >= 8);
     for (const command of commands) {
       assert.ok(skill.includes(`bloodpact ${command}`), `SKILL.md is missing \`bloodpact ${command}\``);
       assert.ok(readme.includes(`bloodpact ${command}`), `README.md is missing \`bloodpact ${command}\``);
@@ -523,6 +613,41 @@ describe("bloodpact CLI end-to-end", () => {
     }
   });
 
+  it("queues builds of the same addon and cleans up after an interrupted one", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bloodpact-lock-"));
+    const dir = join(tmp, "locked");
+    const entry = join(dir, "bloodpact_entry.blood");
+    const start = () => spawn(process.execPath, [CLI, "build"], { cwd: dir, detached: true, stdio: "ignore" });
+    try {
+      runIn(ROOT, CLI, "new", dir, "--local", join(ROOT, "pkg", "bloodpact"));
+      const exits = await Promise.all([start(), start(), start()].map((build) => once(build, "exit")));
+      assert.deepEqual(exits.map(([code]) => code), [0, 0, 0]);
+
+      const lib = join(dir, "lib.blood");
+      writeFileSync(lib, `${readFileSync(lib, "utf8")}\n@derive(bloodpact.Export)\npub fn more() -> u32 { 1 }\n`);
+      const build = start();
+      while (!existsSync(entry) && build.exitCode === null) await new Promise((done) => setTimeout(done, 2));
+      assert.equal(build.exitCode, null, "the build ended before it could be interrupted");
+      process.kill(-build.pid, "SIGINT"); // As Ctrl-C does, to the whole process group.
+      await once(build, "exit");
+      assert.ok(!existsSync(entry));
+
+      writeFileSync(join(dir, ".bloodpact", "build.lock"), String(build.pid));
+      runIn(dir, CLI, "build");
+      assert.ok(!existsSync(join(dir, ".bloodpact", "build.lock")));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects options it does not know", () => {
+    for (const args of [["build", "--esm"], ["build", "--out"], ["new", "x", "--nmae", "y"]]) {
+      const res = spawnSync(process.execPath, [CLI, ...args], { cwd: tmpdir(), encoding: "utf8" });
+      assert.equal(res.status, 1);
+      assert.match(res.stderr, /Unknown or incomplete option '--/);
+    }
+  });
+
   it("scaffolds, builds, and tests a brand-new standalone addon via `bloodpact new`", () => {
     const tmp = mkdtempSync(join(tmpdir(), "bloodpact-e2e-"));
     const demoDir = join(tmp, "demo-addon");
@@ -532,13 +657,13 @@ describe("bloodpact CLI end-to-end", () => {
       const r1 = spawnSync(process.execPath, [cli, "new", demoDir, "--local", localPkg], { encoding: "utf8" });
       assert.equal(r1.status, 0, r1.stderr);
 
-      const r2 = spawnSync(process.execPath, [cli, "build", "--esm"], { cwd: demoDir, encoding: "utf8" });
+      const r2 = spawnSync(process.execPath, [cli, "build"], { cwd: demoDir, encoding: "utf8" });
       assert.equal(r2.status, 0, r2.stderr);
       assert.ok(existsSync(join(demoDir, "package.lock")), "first build must create package.lock");
 
       assert.match(
-        readFileSync(join(demoDir, "index.d.ts"), "utf8"),
-        /Greets someone by name\.\n \*\/\nexport declare function greet\(name: string\): string;/,
+        readFileSync(join(demoDir, "index.d.mts"), "utf8"),
+        /\/\*\* Greets someone by name\. \*\/\nexport declare function greet\(name: string\): string;/,
       );
 
       const r3 = spawnSync(process.execPath, [cli, "test"], { cwd: demoDir, encoding: "utf8" });
@@ -557,7 +682,7 @@ describe("bloodpact CLI end-to-end", () => {
       const r1 = spawnSync(process.execPath, [cli, "new", demoDir, "--local", localPkg], { encoding: "utf8" });
       assert.equal(r1.status, 0, r1.stderr);
 
-      const r2 = spawnSync(process.execPath, [cli, "build", "--target-name", "--esm"], {
+      const r2 = spawnSync(process.execPath, [cli, "build", "--target-name"], {
         cwd: demoDir,
         encoding: "utf8",
       });

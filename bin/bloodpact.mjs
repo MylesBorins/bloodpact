@@ -49,6 +49,163 @@ function ensureLock(cwd) {
   }
 }
 
+/** Layers for the host services whose layer is not named `Live`, or needs another. */
+const HOST_LAYERS = {
+  "bloodpact.Node": ["bloodpact.Live(env)"],
+  "std.sys.Env": ["std.sys.SystemEnv"],
+  "std.sys.Fs": ["std.sys.SystemFs"],
+  "std.sys.Process": ["std.sys.SystemProcess"],
+  "std.sys.Signals": ["std.sys.Signals.Live", "std.sys.SystemProcess"],
+  "std.sys.Stdio": ["std.sys.SystemStdio"],
+};
+
+const ENTRY_FILE = "bloodpact_entry.blood";
+
+/** The layers that exported function `fn` needs, and those that they need in turn. */
+function layersFor(fn, sigs, defaultOf) {
+  const services = new Set(sigs.filter((s) => s.kind === "service").map((s) => s.name));
+  const layers = new Map(sigs.filter((s) => s.kind === "layer").map((s) => [s.name, s.sig]));
+  const found = new Set();
+  const visit = (need, user) => {
+    // Signatures shorten names from an enclosing namespace.
+    const resolve = (name, from, known) =>
+      from.split(".").map((_, i, parts) => parts.slice(0, parts.length - 1 - i).concat(name).join(".")).find((n) => known.has(n));
+    const service = resolve(need, user, services) ?? need;
+    if (service.startsWith("std.") || service === "bloodpact.Node") {
+      for (const layer of HOST_LAYERS[service] ?? [`${service}.Live`]) found.add(layer);
+      return;
+    }
+    const preferred = defaultOf(service);
+    const layer = (preferred && resolve(preferred, service, layers)) ?? `${service}.Live`;
+    if (found.has(layer)) return;
+    if (!layers.has(layer)) throw new Error(`'${user}' needs '${need}', but there is no layer '${layer}'`);
+    if (layers.get(layer).includes(`${layer}(`)) {
+      throw new Error(`'${user}' needs '${need}', but its layer '${layer}' takes parameters, which bloodpact cannot supply`);
+    }
+    found.add(layer);
+    for (const next of needsIn(layers.get(layer))) visit(next, layer);
+  };
+  for (const need of needsIn(fn.sig)) visit(need, fn.name);
+  return [...found];
+}
+
+/** The layer in a service's `default` clause, which signatures leave out. */
+function defaultLayer(blood, cwd, service) {
+  const shown = spawnSync(blood, ["show", "--json", service], { cwd, encoding: "utf8" });
+  const text = shown.status === 0 ? JSON.parse(shown.stdout).text : "";
+  return /^pub (?:shareable )?service \S+ default ([\w.]+)/m.exec(text)?.[1];
+}
+
+/** The signatures in package `pkgName`, or in every package including dependencies. */
+function readSigs(blood, cwd, pkgName) {
+  const args = ["map", "--sig", "--all", "--json", ...(pkgName ? [pkgName] : [])];
+  const map = spawnSync(blood, args, { cwd, encoding: "utf8", maxBuffer: 1 << 28 });
+  let result = {};
+  try {
+    result = JSON.parse(map.stdout);
+  } catch {}
+  if (result.sigs) return result.sigs;
+  const reason = result.diagnostics?.join("\n") || result.message || map.stderr || String(map.error ?? map.stdout);
+  throw new Error(`Could not read ${pkgName ? `'${pkgName}'` : "the workspace"}:\n${reason.trim()}`);
+}
+
+const needsIn = (sig) => /\bneeds \{([^}]*)\}/.exec(sig)?.[1].split(",").map((s) => s.trim()).filter(Boolean) ?? [];
+
+/**
+ * Writes the Blood source that Node calls into: one arm per function deriving `bloodpact.Export`
+ * or `bloodpact.Async`. Entry points must belong to the addon's own package, so a derive in
+ * `bloodpact` cannot supply them. The file exists only while the addon builds.
+ */
+function writeEntry({ blood, cwd, pkgName }) {
+  const sigs = readSigs(blood, cwd, pkgName);
+  const fns = new Map(sigs.filter((s) => s.kind === "fn").map((s) => [s.name, s]));
+  const exported = sigs.flatMap((s) => /^impl bloodpact\.(?:Export|Async) for (.+)$/.exec(s.sig)?.[1] ?? []);
+  if (exported.length === 0) {
+    throw new Error(`'${pkgName}' exports nothing. Put @derive(bloodpact.Export) above a pub fn.`);
+  }
+  for (const name of exported) {
+    if (fns.get(name)?.visibility !== "pub") throw new Error(`Exported function '${name}' must be pub`);
+  }
+  const taken = new Map();
+  for (const name of exported) {
+    const short = name.slice(name.lastIndexOf(".") + 1).replace(/_+(.)/g, (_, c) => c.toUpperCase());
+    if (taken.has(short)) throw new Error(`'${taken.get(short)}' and '${name}' would both export \`${short}\`; rename one`);
+    taken.set(short, name);
+  }
+  const order = (name) => [...fns.keys()].indexOf(name);
+  exported.sort((a, b) => order(a) - order(b));
+
+  const needy = exported.some((name) => needsIn(fns.get(name).sig).length > 0);
+  const all = needy ? readSigs(blood, cwd) : [];
+  const defaults = new Map();
+  const defaultOf = (service) => {
+    if (!defaults.has(service)) defaults.set(service, defaultLayer(blood, cwd, service));
+    return defaults.get(service);
+  };
+  const arms = exported.map((name, id) => {
+    const provided = ["bloodpact.sys.Napi", ...layersFor(fns.get(name), all, defaultOf)];
+    return `        .Some(${id}) => provide { ${provided.join(", ")} } { ${name}.node(env, info, ${id}) }`;
+  });
+  const source = `// Generated by bloodpact while it builds. Do not edit or commit.
+namespace ${pkgName}
+
+@c_fn("bloodpact_dispatch")
+pub fn bloodpact_dispatch(env: u64, info: u64) -> u64 {
+    let called = provide { bloodpact.sys.Napi } { bloodpact.route(env, info) }
+    match called {
+${arms.join("\n")}
+        _ => 0
+    }
+}
+
+@export("napi_register_module_v1")
+pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
+    provide { bloodpact.sys.Napi } { bloodpact.register(env, exports, [${exported.map((name) => `${name}.node_op()`).join(", ")}]) }
+}
+`;
+  const dirs = exported.map((name) => dirname(resolve(cwd, fns.get(name).file)));
+  const path = join(dirs.sort((a, b) => a.length - b.length)[0], ENTRY_FILE);
+  writeFileSync(path, source);
+  return path;
+}
+
+/**
+ * Runs `build` while no other process builds in `cwd`, since builds there share the entry file and
+ * `.bloodpact/`. Several addons can also bootstrap the same installed `core.node` at once.
+ */
+function withBuildLock(cwd, build) {
+  const lock = join(cwd, ".bloodpact", "build.lock");
+  mkdirSync(dirname(lock), { recursive: true });
+  for (;;) {
+    try {
+      writeFileSync(lock, String(process.pid), { flag: "wx" });
+      break;
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+    }
+    let owner;
+    try {
+      owner = Number(readFileSync(lock, "utf8"));
+      // An empty file belongs to a process that is still writing its ID.
+      if (owner) process.kill(owner, 0);
+    } catch (err) {
+      // ESRCH: the build that held the lock was killed.
+      if (err.code === "ESRCH") rmSync(lock, { force: true });
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
+  // `run` exits the process when a build fails, and these signals would skip `exit` handlers.
+  const unlock = () => rmSync(lock, { force: true });
+  const stop = () => process.exit(130);
+  process.once("exit", unlock).once("SIGINT", stop).once("SIGTERM", stop);
+  try {
+    return build();
+  } finally {
+    unlock();
+    process.off("exit", unlock).off("SIGINT", stop).off("SIGTERM", stop);
+  }
+}
+
 /**
  * The single bootstrap build primitive: compiles a Blood package to a staticlib
  * and links it into a native `.node` addon using the platform C linker.
@@ -62,7 +219,13 @@ export function compileAddon({ cwd, pkgName, outPath, dev = false }) {
   const archivePath = join(buildDir, `lib${pkgName}.a`);
   const buildArgs = ["build", pkgName, "--emit", "staticlib", "-o", archivePath];
   if (dev) buildArgs.push("--dev");
+  const entry = writeEntry({ blood, cwd, pkgName });
+  // `run` exits the process when the build fails.
+  const removeEntry = () => rmSync(entry, { force: true });
+  process.once("exit", removeEntry);
   run(blood, buildArgs, cwd);
+  removeEntry();
+  process.off("exit", removeEntry);
 
   const cc = process.env.BLOOD_CC || "cc";
   const os = platform();
@@ -104,10 +267,13 @@ async function loadCore() {
     newestMtimeMs(join(CLI_ROOT, "pkg", "bloodpact")),
     newestMtimeMs(join(CLI_ROOT, "pkg", "core")),
   );
-  const needsBuild = !existsSync(coreNode) || statSync(coreNode).mtimeMs < srcMtime;
-  if (needsBuild) {
-    console.error("[bloodpact] bootstrapping self-hosted core.node...");
-    compileAddon({ cwd: CLI_ROOT, pkgName: "core", outPath: coreNode, dev: false });
+  const needsBuild = () => !existsSync(coreNode) || statSync(coreNode).mtimeMs < srcMtime;
+  if (needsBuild()) {
+    withBuildLock(CLI_ROOT, () => {
+      if (!needsBuild()) return;
+      console.error("[bloodpact] bootstrapping self-hosted core.node...");
+      compileAddon({ cwd: CLI_ROOT, pkgName: "core", outPath: coreNode, dev: false });
+    });
   }
   return require(coreNode);
 }
@@ -133,7 +299,6 @@ function readPackageJson(cwd) {
 function parseFlags(argv) {
   const flags = {
     dev: false,
-    esm: false,
     targetName: false,
     ciOnly: false,
     pkg: null,
@@ -147,7 +312,6 @@ function parseFlags(argv) {
     const arg = argv[i];
     if (arg === "--dev") flags.dev = true;
     else if (arg === "--release") flags.dev = false;
-    else if (arg === "--esm") flags.esm = true;
     else if (arg === "--target-name") flags.targetName = true;
     else if (arg === "--ci-only") flags.ciOnly = true;
     else if (arg === "--pkg" && argv[i + 1]) flags.pkg = argv[++i];
@@ -155,7 +319,8 @@ function parseFlags(argv) {
     else if (arg === "--name" && argv[i + 1]) flags.name = argv[++i];
     else if (arg === "--local" && argv[i + 1]) flags.local = argv[++i];
     else if (arg === "--artifacts" && argv[i + 1]) flags.artifacts = argv[++i];
-    else if (!arg.startsWith("-")) flags.positional.push(arg);
+    else if (arg.startsWith("-")) throw new Error(`Unknown or incomplete option '${arg}'`);
+    else flags.positional.push(arg);
   }
   return flags;
 }
@@ -208,34 +373,15 @@ async function cmdNew(argv) {
     join(targetDir, "lib.blood"),
     `namespace ${pkgName}
 
-priv fn format_greeting(name: str) -> str {
-    "Hello from Blood, $name!"
-}
+/// Greets someone by name.
+@derive(bloodpact.Export)
+pub fn greet(name: str) -> str { "Hello from Blood, $name!" }
 
-@derive(bloodpact.Api)
-pub service Addon {
-    /// Greets someone by name.
-    fn greet(name: str) -> str
-    fn add(a: i32, b: i32) -> i32
-}
+@derive(bloodpact.Export)
+pub fn add(a: i32, b: i32) -> i32 { a + b }
 
-pub layer Addon.Live: Addon {
-    fn greet(name: str) -> str { format_greeting(name) }
-    fn add(a: i32, b: i32) -> i32 { a + b }
-}
-
-@c_fn("bloodpact_dispatch")
-pub fn dispatch(env: u64, info: u64) -> u64 {
-    provide { bloodpact.sys.Napi, Addon.Live } { Addon.Node.dispatch(env, info) }
-}
-
-@export("napi_register_module_v1")
-pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
-    provide { bloodpact.sys.Napi } { Addon.Node.register(env, exports) }
-}
-
-test "formats greeting" {
-    assert format_greeting("world") == "Hello from Blood, world!"
+test "greets by name" {
+    assert greet("world") == "Hello from Blood, world!"
 }
 `,
   );
@@ -248,9 +394,9 @@ test "formats greeting" {
         version: "0.1.0",
         type: "module",
         main: "./index.mjs",
-        types: "./index.d.ts",
+        types: "./index.d.mts",
         scripts: {
-          build: "bloodpact build --esm",
+          build: "bloodpact build",
           check: "bloodpact check",
           test: "bloodpact test",
           clean: "bloodpact clean",
@@ -280,10 +426,10 @@ it("adds integers in Blood", () => {
 `,
   );
 
-  writeFileSync(join(targetDir, ".gitignore"), ".bloodpact/\n*.node\n*.a\nindex.mjs\nindex.d.ts\nnode_modules/\n");
+  writeFileSync(join(targetDir, ".gitignore"), `.bloodpact/\n${ENTRY_FILE}\n*.node\n*.a\nindex.mjs\nindex.d.mts\nnode_modules/\n`);
 
   console.log(`ok: created bloodpact addon '${pkgName}' in ${targetArg}`);
-  console.log(`\nNext steps:\n  cd ${targetArg}\n  bloodpact build --esm\n  bloodpact test`);
+  console.log(`\nNext steps:\n  cd ${targetArg}\n  bloodpact build\n  bloodpact test`);
 }
 
 async function cmdBuild(argv) {
@@ -309,34 +455,23 @@ async function cmdBuild(argv) {
   const binaryName = bpCfg.binaryName ?? pkgName;
   const defaultOut = flags.targetName ? `./${binaryName}.${currentTriple()}.node` : `./${binaryName}.node`;
   const outPath = resolve(cwd, flags.out ?? defaultOut);
-  ensureLock(cwd);
-  compileAddon({ cwd, pkgName, outPath, dev: flags.dev });
+  withBuildLock(cwd, () => {
+    ensureLock(cwd);
+    compileAddon({ cwd, pkgName, outPath, dev: flags.dev });
+  });
   console.log(`ok: built ${relative(cwd, outPath) || outPath}`);
 
-  if (flags.esm) {
-    const libCandidates = [
-      join(cwd, "lib.blood"),
-      join(cwd, "src", "lib.blood"),
-      join(cwd, "pkg", pkgName, "lib.blood"),
-    ];
-    const libPath = libCandidates.find((p) => existsSync(p));
-    if (libPath) {
-      // Addons built with `@derive(bloodpact.Api)` describe their own exports and types.
-      const typed = require(outPath).__bloodpact;
-      const exports = typed?.exports ?? core.scanExports(readFileSync(libPath, "utf8"));
-      const outDir = dirname(outPath);
-      const usePlatformLoader = Boolean(flags.targetName || bpCfg.packagePrefix || bpCfg.targets);
-      if (usePlatformLoader) {
-        const pkgPrefix = bpCfg.packagePrefix ?? pkgJson?.name ?? binaryName;
-        writeFileSync(join(outDir, "index.mjs"), core.generatePlatformLoader(binaryName, pkgPrefix, exports));
-      } else {
-        const relAddon = `./${relative(outDir, outPath)}`;
-        writeFileSync(join(outDir, "index.mjs"), core.generateEsmWrapper(relAddon, exports));
-      }
-      writeFileSync(join(outDir, "index.d.ts"), typed?.dts ?? core.generateDts(exports));
-      console.log(`ok: generated index.mjs and index.d.ts (${exports.length} exports)`);
-    }
-  }
+  // The self-hosted core addon is loaded directly.
+  if (pkgName === "core" && cwd === CLI_ROOT) return;
+  const { exports, dts } = require(outPath).__bloodpact;
+  const outDir = dirname(outPath);
+  const loader =
+    flags.targetName || bpCfg.packagePrefix || bpCfg.targets
+      ? core.generatePlatformLoader(binaryName, bpCfg.packagePrefix ?? pkgJson?.name ?? binaryName, exports)
+      : core.generateEsmWrapper(`./${relative(outDir, outPath)}`, exports);
+  writeFileSync(join(outDir, "index.mjs"), loader);
+  writeFileSync(join(outDir, "index.d.mts"), dts);
+  console.log(`ok: generated index.mjs and index.d.mts (${exports.length} exports)`);
 }
 
 async function cmdPrepublish(argv) {
@@ -371,7 +506,7 @@ async function cmdPrepublish(argv) {
     const targetDir = join(cwd, "npm", triple);
     mkdirSync(targetDir, { recursive: true });
 
-    const manifest = core.generatePlatformPkgJson(targetPkgName, version, binaryFile, triple, license, repoUrl);
+    const manifest = core.generatePlatformPkgJson({ pkgName: targetPkgName, version, binaryFile, triple, license, repoUrl });
     writeFileSync(join(targetDir, "package.json"), manifest);
 
     const licensePath = join(cwd, "LICENSE");
@@ -469,7 +604,14 @@ async function cmdBootstrapNpm(argv) {
     let manifest;
     if (entry.triple) {
       const raw = JSON.parse(
-        core.generatePlatformPkgJson(entry.name, bootstrapVersion, `${binaryName}.${entry.triple}.node`, entry.triple, license, repoUrl),
+        core.generatePlatformPkgJson({
+          pkgName: entry.name,
+          version: bootstrapVersion,
+          binaryFile: `${binaryName}.${entry.triple}.node`,
+          triple: entry.triple,
+          license,
+          repoUrl,
+        }),
       );
       raw.files = [];
       delete raw.main;

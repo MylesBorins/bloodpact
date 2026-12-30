@@ -1,14 +1,11 @@
 # bloodpact API Reference
 
-## Typed exports
+## Exporting functions
 
-`@derive(bloodpact.Api)` on service `T` generates:
+- `@derive(bloodpact.Export)` exports a `pub fn`.
+- `@derive(bloodpact.Async)` exports it as a function that returns a `Promise`.
 
-- `T.Node.dispatch(env, info) -> u64`, which needs `bloodpact.sys.Napi` and `T`.
-- `T.Node.register(env, exports) -> u64`, which needs `bloodpact.sys.Napi`.
-- `T.Node.ops() -> Vec<bloodpact.Op>`, a description of every export. `bloodpact.dts(ops)` renders it as TypeScript.
-
-`@derive(bloodpact.Data)` on a struct or enum lets it cross to JavaScript.
+Each derive writes `f.node`, which handles a call, and `f.node_op`, which describes the function. `bloodpact build` finds every derived function and generates the entry points that call them, so no other file should define `bloodpact_dispatch` or `napi_register_module_v1`.
 
 | Blood | TypeScript | Notes |
 |---|---|---|
@@ -16,21 +13,18 @@
 | `f32`, `f64` | `number` | |
 | Integers up to 32 bits | `number` | Fractions and out-of-range values throw `TypeError` |
 | `i64`, `u64` | `bigint` | Out-of-range values throw `TypeError` |
-| `Vec<u8>` | `Uint8Array` | Copied; results are Node `Buffer`s |
-| `Vec<T>` | `T[]` | |
+| `Vec<u8>`, `[u8]` | `Uint8Array` in, `Buffer` out | Copied |
+| `Vec<T>`, `[T]` | `T[]` | Slices are for whole parameters |
+| `[T; N]` | `T[]` | Results only |
+| `(A, B)` | `[A, B]` | |
 | `Option<T>` | `T \| undefined` | `null` is accepted; absent fields are omitted |
-| Struct deriving `bloodpact.Data` | `interface` | |
-| Enum deriving `bloodpact.Data` | Union tagged with `$` | Variants without fields are strings; positional fields are `_0`, `_1` |
+| Struct | `interface` | Callers can leave out fields that have defaults |
+| Enum | Union | A variant without fields is a string, such as `"pixelLimit"`. One with fields is an object tagged with `$`; positional fields are `_0`, `_1` |
+| `type Size = u32 where self > 0` | The base type | Values that break the rule throw `TypeError` |
 | `()` | `void` | |
 | `bloodpact.Value` | `unknown` | Passed through unread |
 
-`@bloodpact.async` before an operation runs it on libuv's thread pool and returns a `Promise`. Any `Data` type works except those containing `bloodpact.Value`. The layer is created again on the worker thread for each call, and `bloodpact.Node` calls in it fail.
-
-A layer that calls `bloodpact.Node` declares `needs { bloodpact.Node }`, and `dispatch` provides `bloodpact.Live(env, info)` before it:
-
-```blood
-provide { bloodpact.sys.Napi, bloodpact.Live(env, info), Addon.Live } { Addon.Node.dispatch(env, info) }
-```
+A type used by a function's arguments and by a result becomes two interfaces when they differ, such as `Options` for results and `OptionsInput` for arguments. When two types share a name, the second gets its namespace in front, so `image.Error` is `ImageError`.
 
 ## Types (`namespace bloodpact`)
 
@@ -40,26 +34,12 @@ provide { bloodpact.sys.Napi, bloodpact.Live(env, info), Addon.Live } { Addon.No
   - `Error.message(text: str)` -> throws JS `Error`
   - `Error.type_error(text: str)` -> throws JS `TypeError`
   - `Error.napi_status(status: i32, context: str)` -> throws JS `Error`
-  - `Error.Thrown { path: str, value: Js }` -> throws a `BloodError`. Derived code creates it from declared failures; an exhaustive `match` on `Error` must handle it.
-- `Module { pub env: u64, pub exports: u64 }`: passed to `bloodpact.init`; call `m.export_fn("jsName", id)?`.
+  - `Error.Thrown { path, code, message, value }` -> throws a `BloodError`. Generated code creates it from declared failures; an exhaustive `match` on `Error` must handle it.
 - `Deferred { pub raw: u64 }` and `PromisePair { pub deferred: Deferred, pub promise: Value }`.
 
 ## `bloodpact.Node` Service Operations
 
-Every op fails with `{ bloodpact.Error }`.
-
-### Arguments
-- `argc() -> u64`
-- `args() -> Vec<Value>`
-- `arg(idx: u64) -> Value` (fails `TypeError` if missing)
-- `arg_opt(idx: u64) -> Option<Value>` (`.None` if missing or `undefined`)
-- `arg_str(idx: u64) -> str`
-- `arg_i64(idx: u64) -> i64`
-- `arg_f64(idx: u64) -> f64`
-- `arg_bool(idx: u64) -> bool`
-- `arg_str_vec(idx: u64) -> Vec<str>`
-- `arg_bytes(idx: u64) -> Vec<u8>` (Node `Buffer`)
-- `arg_external(idx: u64) -> u64`
+Functions that use it declare `needs { bloodpact.Node }`. Every op fails with `{ bloodpact.Error }`.
 
 ### Constructors
 - `undefined() -> Value`
@@ -72,7 +52,6 @@ Every op fails with `{ bloodpact.Error }`.
 - `string(s: str) -> Value`
 - `object() -> Value`
 - `array(len: u64) -> Value`
-- `string_array(items: Vec<str>) -> Value`
 - `buffer(bytes: [u8]) -> Value` (copies into a new Node `Buffer`)
 - `external(handle: u64) -> Value`
 
@@ -98,82 +77,37 @@ Every op fails with `{ bloodpact.Error }`.
 - `array_get(arr: Value, idx: u64) -> Value`
 - `array_set(arr: Value, idx: u64, val: Value)`
 
-### Promises & Async Worker Pool
+### Promises
 - `promise() -> PromisePair`
 - `resolve_deferred(deferred: Deferred, val: Value)`
 - `reject_deferred(deferred: Deferred, message: str)`
-- `spawn_async_i64(label: str, op_id: u64, input: i64) -> Value`
 
 ## Patterns
 
 ### Owned Native State (`std.hot` + `External`)
 
-Pass the handle to JavaScript as a `bloodpact.Value`. The layer needs `bloodpact.Node`, so `dispatch` also provides `bloodpact.Live(env, info)`.
+Pass the handle to JavaScript as a `bloodpact.Value`. JavaScript must call `drop`; garbage collection does not free the state.
 
 ```blood
 @derive(Copy)
 priv struct Counter { count: i32 }
 
-@derive(bloodpact.Api)
-pub service Counters {
-    fn create(start: i32) -> bloodpact.Value fails { bloodpact.Error }
-    fn add(counter: bloodpact.Value, delta: i32) -> i32 fails { bloodpact.Error }
-    fn drop(counter: bloodpact.Value) -> bool fails { bloodpact.Error }
+@derive(bloodpact.Export)
+pub fn create(start: i32) -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
+    bloodpact.Node.external(std.hot.box_new(Counter { count: start }))?
 }
 
-pub layer Counters.Live: Counters needs { bloodpact.Node } {
-    fn create(start: i32) -> bloodpact.Value fails { bloodpact.Error } {
-        bloodpact.Node.external(std.hot.box_new(Counter { count: start }))?
+@derive(bloodpact.Export)
+pub fn add(counter: bloodpact.Value, delta: i32) -> i32 needs { bloodpact.Node } fails { bloodpact.Error } {
+    let next = std.hot.try_with_box_mut<Counter, i32>(bloodpact.Node.as_external(counter)?) { mut c =>
+        c.count += delta
+        c.count
     }
-
-    fn add(counter: bloodpact.Value, delta: i32) -> i32 fails { bloodpact.Error } {
-        let handle = bloodpact.Node.as_external(counter)?
-        let next = std.hot.try_with_box_mut<Counter, i32>(handle) { mut c =>
-            c.count += delta
-            c.count
-        }
-        next ?? fail bloodpact.Error.message("Counter handle has been dropped")
-    }
-
-    fn drop(counter: bloodpact.Value) -> bool fails { bloodpact.Error } {
-        std.hot.try_box_drop<Counter>(bloodpact.Node.as_external(counter)?)
-    }
-}
-```
-
-### Background Work Registered by Hand
-
-Use `@bloodpact.async` in an `Api` service where possible. `spawn_async_i64` serves addons that register exports with `m.export_fn`, and carries one `i64` each way.
-
-```blood
-priv fn sum_up_to(n: i64) -> i64 {
-    let acc: i64 = 0
-    let i: i64 = 1
-    while i <= n {
-        acc += i
-        i += 1
-    }
-    acc
+    next ?? fail bloodpact.Error.message("Counter has been dropped")
 }
 
-priv fn async_sum() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    bloodpact.Node.spawn_async_i64("my_addon.asyncSum", 0, bloodpact.Node.arg_i64(0)?)?
-}
-
-@c_fn("bloodpact_async_i64_exec")
-pub fn async_exec(_env: u64, data: u64) {
-    bloodpact.handle_async_i64(data) { op_id, n =>
-        match op_id {
-            0 => sum_up_to(n)
-            _ => 0
-        }
-    }
-}
-
-@c_fn("bloodpact_async_i64_complete")
-pub fn async_complete(env: u64, status: i32, data: u64) {
-    provide { bloodpact.sys.Napi } {
-        bloodpact.complete_async_i64(env, status, data)
-    }
+@derive(bloodpact.Export)
+pub fn drop(counter: bloodpact.Value) -> bool needs { bloodpact.Node } fails { bloodpact.Error } {
+    std.hot.try_box_drop<Counter>(bloodpact.Node.as_external(counter)?)
 }
 ```

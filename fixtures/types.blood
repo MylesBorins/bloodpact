@@ -1,0 +1,132 @@
+/// Every number type, at its natural width.
+@derive(Copy)
+pub struct Scalars {
+    byte: u8
+    short: u16
+    word: u32
+    tiny: i8
+    small: i16
+    int: i32
+    single: f32
+    big: i64
+    huge: u64
+}
+
+pub enum Shape { Dot, Circle { radius: f64 }, Pair(i32, Option<str>) }
+pub struct Echoed { value: Scalars, shape: Shape, bytes: Vec<u8> }
+pub struct Nested { shapes: Vec<Shape>, grid: Vec<Vec<i32>>, blobs: Vec<Vec<u8>>, maybe: Vec<Option<str>>, any_value: bloodpact.Value }
+pub struct Page<T> { items: Vec<T>, next: Option<u32> }
+pub type Size = u32 where self > 0
+pub enum Fit { Cover, FillAll }
+
+/// How to draw.
+pub struct DrawOptions {
+    /// Percent of full size.
+    scale: Size = 100
+    fit: Fit = .Cover
+    tags: Vec<str> = ["none"]
+    label: Option<str> = .None
+}
+
+pub struct Rejected { message: str, code: u32 }
+pub enum Broken {
+    /// The service is offline.
+    Offline
+    TooBusy { retry_after: u32, zone: str }
+}
+
+@derive(bloodpact.Export)
+pub fn echo_scalars(value: Scalars) -> Scalars { value }
+@derive(bloodpact.Export)
+pub fn echo_shape(value: Shape) -> Shape { value.clone() }
+@derive(bloodpact.Export)
+pub fn echo_nested(value: Nested) -> Nested { value.clone() }
+@derive(bloodpact.Export)
+pub fn echo_pairs(pairs: Vec<(u32, str)>) -> Vec<(u32, str)> { pairs.clone() }
+@derive(bloodpact.Export)
+pub fn echo_options(options: DrawOptions) -> DrawOptions { options.clone() }
+@derive(bloodpact.Export)
+pub fn page_of(items: Vec<str>) -> Page<str> { Page { items: items.clone(), next: .Some(2) } }
+@derive(bloodpact.Export)
+pub fn page_of_numbers(items: Vec<u32>) -> Page<u32> { Page { items: items.clone(), next: .None } }
+@derive(bloodpact.Export)
+pub fn array() -> [u32; 3] { [1, 2, 3] }
+@derive(bloodpact.Export)
+pub fn reverse(bytes: [u8]) -> Vec<u8> { [bytes[bytes.len() - 1 - i] for i in 0..bytes.len()] }
+@derive(bloodpact.Export)
+pub fn total(values: [u32]) -> u32 {
+    let sum: u32 = 0
+    for v in values { sum += v }
+    sum
+}
+@derive(bloodpact.Export)
+pub fn area(width: Size, height: Size) -> u32 { width * height }
+@derive(bloodpact.Export)
+pub fn negate(value: bool) -> bool { !value }
+
+/// Types from other packages need no declarations.
+@derive(bloodpact.Export)
+pub fn diff_solid(size: u32, tolerance: Option<u8>) -> image.DiffReport fails { image.Error } {
+    let a = image.Image { w: size, h: size, pixels: Vec.filled(size.to_u64() * size.to_u64() * 4, 9u8) }
+    image.diff(a, a, image.DiffOptions.within(tolerance ?? 0))?
+}
+@derive(bloodpact.Export)
+pub fn inspect(input: [u8], caps: image.Caps) -> image.Header fails { image.Error } { image.inspect(input, caps)? }
+
+@derive(bloodpact.Export)
+pub fn fail_with(kind: str) fails { Rejected, Broken, bloodpact.Error } {
+    match kind {
+        "rejected" => fail Rejected { message: "not allowed", code: 7 }
+        "busy" => fail Broken.TooBusy { retry_after: 30, zone: "a" }
+        "offline" => fail Broken.Offline
+        "type" => fail bloodpact.Error.type_error("wrong kind")
+        _ => fail bloodpact.Error.message("a\0b")
+    }
+}
+/// Fails with its argument.
+@derive(bloodpact.Export)
+pub fn read_back(message: str) fails { Rejected } { fail Rejected { message: message.clone(), code: 1 } }
+@derive(bloodpact.Async)
+pub fn fail_later(kind: str) fails { Rejected, Broken, bloodpact.Error } { fail_with(kind)? }
+
+@derive(bloodpact.Async)
+pub fn sum(values: Vec<u32>, scale: Option<u32>) -> f64 { total(values).to_f64() * (scale ?? 1).to_f64() }
+@derive(bloodpact.Async)
+pub fn echo_later(value: Scalars, shape: Shape, bytes: Vec<u8>) -> Echoed {
+    Echoed { value, shape: shape.clone(), bytes: bytes.clone() }
+}
+/// Keeps a worker busy for about `ms` milliseconds.
+@derive(bloodpact.Async)
+pub fn spin(ms: u32) {
+    let end = std.perf.now_ns() + ms.to_u64() * 1_000_000
+    while std.perf.now_ns() < end {}
+}
+
+/// Functions can use the host, and services with a `Live` layer.
+@derive(bloodpact.Async)
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+pub service Config { fn home() -> Option<str> }
+pub layer Config.Live: Config needs { std.sys.Env } {
+    fn home() -> Option<str> { std.sys.Env.var("HOME") }
+}
+@derive(bloodpact.Export)
+pub fn home() -> Option<str> needs { Config } { Config.home() }
+
+@derive(Copy)
+priv struct Counter { count: i32 }
+@derive(bloodpact.Export)
+pub fn counter_new(start: i32) -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
+    bloodpact.Node.external(std.hot.box_new(Counter { count: start }))?
+}
+@derive(bloodpact.Export)
+pub fn counter_add(counter: bloodpact.Value, delta: i32) -> i32 needs { bloodpact.Node } fails { bloodpact.Error } {
+    let next = std.hot.try_with_box_mut<Counter, i32>(bloodpact.Node.as_external(counter)?) { mut c =>
+        c.count += delta
+        c.count
+    }
+    next ?? fail bloodpact.Error.message("Counter has been dropped")
+}
+@derive(bloodpact.Export)
+pub fn counter_drop(counter: bloodpact.Value) -> bool needs { bloodpact.Node } fails { bloodpact.Error } {
+    std.hot.try_box_drop<Counter>(bloodpact.Node.as_external(counter)?)
+}

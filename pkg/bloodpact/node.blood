@@ -7,21 +7,8 @@ priv fn check_status(status: i32, context: str) fails { Error } {
 }
 
 /// First-class Blood service representing the active Node-API runtime context.
-/// Handlers declare `needs { bloodpact.Node } fails { bloodpact.Error }` — no manual
-/// context threading, no raw FFI types, and swappable with a test layer in `blood test`.
+/// Functions that use it declare `needs { bloodpact.Node } fails { bloodpact.Error }`.
 pub service Node {
-    // Arguments
-    fn argc() -> u64 fails { Error }
-    fn args() -> Vec<Value> fails { Error }
-    fn arg(idx: u64) -> Value fails { Error }
-    fn arg_opt(idx: u64) -> Option<Value> fails { Error }
-    fn arg_str(idx: u64) -> str fails { Error }
-    fn arg_i64(idx: u64) -> i64 fails { Error }
-    fn arg_f64(idx: u64) -> f64 fails { Error }
-    fn arg_bool(idx: u64) -> bool fails { Error }
-    fn arg_str_vec(idx: u64) -> Vec<str> fails { Error }
-    fn arg_bytes(idx: u64) -> Vec<u8> fails { Error }
-
     // Type inspection & primitives
     fn type_of(val: Value) -> Kind fails { Error }
     fn undefined() -> Value fails { Error }
@@ -56,7 +43,6 @@ pub service Node {
     fn array_len(arr: Value) -> u64 fails { Error }
     fn array_get(arr: Value, idx: u64) -> Value fails { Error }
     fn array_set(arr: Value, idx: u64, val: Value) fails { Error }
-    fn string_array(items: Vec<str>) -> Value fails { Error }
 
     // Buffers
     fn is_buffer(val: Value) -> bool fails { Error }
@@ -67,13 +53,11 @@ pub service Node {
     // Externals (opaque native handles backed by `std.hot`)
     fn external(handle: u64) -> Value fails { Error }
     fn as_external(val: Value) -> u64 fails { Error }
-    fn arg_external(idx: u64) -> u64 fails { Error }
 
-    // Promises & libuv async threadpool work
+    // Promises
     fn promise() -> PromisePair fails { Error }
     fn resolve_deferred(deferred: Deferred, val: Value) fails { Error }
     fn reject_deferred(deferred: Deferred, message: str) fails { Error }
-    fn spawn_async_i64(label: str, op_id: u64, input: i64) -> Value fails { Error }
 }
 
 priv fn raw_argc(env: u64, info: u64) -> u64 needs { bloodpact.sys.Napi } fails { Error } {
@@ -101,14 +85,6 @@ priv fn raw_args(env: u64, info: u64) -> Vec<Value> needs { bloodpact.sys.Napi }
         out.push(Value { raw: raw[i] })
     }
     out
-}
-
-priv fn raw_arg(env: u64, info: u64, idx: u64) -> Value needs { bloodpact.sys.Napi } fails { Error } {
-    let all = raw_args(env, info)?
-    if idx >= all.len() {
-        fail Error.type_error("Expected at least ${idx + 1} argument(s), got ${all.len()}")
-    }
-    all[idx]
 }
 
 priv fn raw_type_of(env: u64, val: Value) -> Kind needs { bloodpact.sys.Napi } fails { Error } {
@@ -217,41 +193,7 @@ priv fn raw_array_len(env: u64, arr: Value) -> u64 needs { bloodpact.sys.Napi } 
 }
 
 /// Live Node-API implementation of `bloodpact.Node`.
-pub layer Live(env: u64, info: u64): Node needs { bloodpact.sys.Napi } {
-    fn argc() -> u64 fails { Error } { raw_argc(env, info)? }
-    fn args() -> Vec<Value> fails { Error } { raw_args(env, info)? }
-    fn arg(idx: u64) -> Value fails { Error } { raw_arg(env, info, idx)? }
-
-    fn arg_opt(idx: u64) -> Option<Value> fails { Error } {
-        let all = raw_args(env, info)?
-        if idx >= all.len() {
-            return .None
-        }
-        let val = all[idx]
-        if raw_type_of(env, val)? is .Undefined {
-            return .None
-        }
-        .Some(val)
-    }
-
-    fn arg_str(idx: u64) -> str fails { Error } { raw_as_str(env, raw_arg(env, info, idx)?)? }
-    fn arg_i64(idx: u64) -> i64 fails { Error } { raw_as_i64(env, raw_arg(env, info, idx)?)? }
-    fn arg_f64(idx: u64) -> f64 fails { Error } { raw_as_f64(env, raw_arg(env, info, idx)?)? }
-    fn arg_bool(idx: u64) -> bool fails { Error } { raw_as_bool(env, raw_arg(env, info, idx)?)? }
-    fn arg_bytes(idx: u64) -> Vec<u8> fails { Error } { raw_as_bytes(env, raw_arg(env, info, idx)?)? }
-
-    fn arg_str_vec(idx: u64) -> Vec<str> fails { Error } {
-        let arr = raw_arg(env, info, idx)?
-        let n = raw_array_len(env, arr)?
-        let out: Vec<str> = Vec.with_capacity(n)
-        for i in 0..n {
-            let elem: u64 = 0
-            check_status(bloodpact.sys.Napi.get_element(env, arr.raw, i.to_u32(), mut elem), "napi_get_element")?
-            out.push(raw_as_str(env, Value { raw: elem })?)
-        }
-        out
-    }
-
+pub layer Live(env: u64): Node needs { bloodpact.sys.Napi } {
     fn type_of(val: Value) -> Kind fails { Error } { raw_type_of(env, val)? }
 
     fn undefined() -> Value fails { Error } {
@@ -372,17 +314,6 @@ pub layer Live(env: u64, info: u64): Node needs { bloodpact.sys.Napi } {
         check_status(bloodpact.sys.Napi.set_element(env, arr.raw, idx.to_u32(), val.raw), "napi_set_element")?
     }
 
-    fn string_array(items: Vec<str>) -> Value fails { Error } {
-        let out: u64 = 0
-        let st = bloodpact.sys.Napi.create_array_with_length(env, std.ffi.CSize.from_u64(items.len()), mut out)
-        check_status(st, "napi_create_array_with_length")?
-        for i in 0..items.len() {
-            let s = raw_string(env, items[i])?
-            check_status(bloodpact.sys.Napi.set_element(env, out, i.to_u32(), s.raw), "napi_set_element")?
-        }
-        Value { raw: out }
-    }
-
     fn is_buffer(val: Value) -> bool fails { Error } {
         let out = false
         check_status(bloodpact.sys.Napi.is_buffer(env, val.raw, mut out), "napi_is_buffer")?
@@ -431,16 +362,6 @@ pub layer Live(env: u64, info: u64): Node needs { bloodpact.sys.Napi } {
         data
     }
 
-    fn arg_external(idx: u64) -> u64 fails { Error } {
-        let val = raw_arg(env, info, idx)?
-        if !(raw_type_of(env, val)? is .External) {
-            fail Error.type_error("Expected External handle")
-        }
-        let data: u64 = 0
-        check_status(bloodpact.sys.Napi.get_value_external(env, val.raw, mut data), "napi_get_value_external")?
-        data
-    }
-
     fn promise() -> PromisePair fails { Error } {
         let deferred: u64 = 0
         let promise: u64 = 0
@@ -460,39 +381,5 @@ pub layer Live(env: u64, info: u64): Node needs { bloodpact.sys.Napi } {
         let err_val: u64 = 0
         check_status(bloodpact.sys.Napi.create_error(env, 0, msg_val.raw, mut err_val), "napi_create_error")?
         check_status(bloodpact.sys.Napi.reject_deferred(env, deferred.raw, err_val), "napi_reject_deferred")?
-    }
-
-    fn spawn_async_i64(label: str, op_id: u64, input: i64) -> Value fails { Error } {
-        let deferred: u64 = 0
-        let promise: u64 = 0
-        check_status(bloodpact.sys.Napi.create_promise(env, mut deferred, mut promise), "napi_create_promise")?
-        let job_id = std.hot.box_new_shared(AsyncI64Job {
-            deferred: deferred,
-            work: 0,
-            op_id: op_id,
-            input: input,
-            output: 0,
-        })
-        let name_val = raw_string(env, label)?
-        let work: u64 = 0
-        let exec_cb = bloodpact.sys.Napi.async_i64_exec_ptr()
-        let complete_cb = bloodpact.sys.Napi.async_i64_complete_ptr()
-        let st1 = bloodpact.sys.Napi.create_async_work(
-            env, 0, name_val.raw, exec_cb, complete_cb, job_id, mut work,
-        )
-        if st1 != bloodpact.sys.NAPI_OK {
-            std.hot.box_drop<AsyncI64Job>(job_id)
-            fail Error.napi_status(st1, "napi_create_async_work")
-        }
-        let _ = std.hot.try_with_box_mut<AsyncI64Job, ()>(job_id) { mut job =>
-            job.work = work
-        }
-        let st2 = bloodpact.sys.Napi.queue_async_work(env, work)
-        if st2 != bloodpact.sys.NAPI_OK {
-            let _ = bloodpact.sys.Napi.delete_async_work(env, work)
-            std.hot.box_drop<AsyncI64Job>(job_id)
-            fail Error.napi_status(st2, "napi_queue_async_work")
-        }
-        Value { raw: promise }
     }
 }

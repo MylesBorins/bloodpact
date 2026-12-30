@@ -1,12 +1,5 @@
 namespace bloodpact
 
-/// Module builder passed to `bloodpact.init`.
-@derive(Copy)
-pub struct Module {
-    pub env: u64
-    pub exports: u64
-}
-
 /// Throws `err`, unless a JS exception is already on its way out.
 priv fn throw_js_error(env: u64, err: Error) needs { bloodpact.sys.Napi } {
     let pending = false
@@ -23,124 +16,55 @@ priv fn throw_js_error(env: u64, err: Error) needs { bloodpact.sys.Napi } {
     }
 }
 
-/// Reads the dispatch export ID for the current N-API callback invocation.
-pub fn dispatch_id(env: u64, info: u64) -> u64 needs { bloodpact.sys.Napi } fails { Error } {
-    let argc: u64 = 0
-    let this_arg: u64 = 0
-    let data: u64 = 0
-    let st = bloodpact.sys.Napi.get_cb_info_meta(env, info, mut argc, .None, mut this_arg, mut data)
-    if st != bloodpact.sys.NAPI_OK {
-        fail Error.napi_status(st, "napi_get_cb_info")
-    }
-    data
-}
-
-/// Finishes a callback by returning `val.raw`, or throwing `Error` as a JS exception and returning `0`.
-pub fn finish(env: u64, res: Result<Value, Error>) -> u64 needs { bloodpact.sys.Napi } {
-    match res {
-        .Ok(val) => val.raw
-        .Err(e) => {
-            throw_js_error(env, e)
-            0
+/// The export that `bloodpact_dispatch` was called for, or `.None` when there is nothing left to
+/// run. See c/trampoline.c: env 0 runs a queued job, and info 0 settles a finished one.
+pub fn route(env: u64, info: u64) -> Option<u64> needs { bloodpact.sys.Napi } {
+    try {
+        if env == 0 { return .Some(read_op(info)?) }
+        if info == 0 { settle_job(env); return .None }
+        let argc: u64 = 0
+        let this_arg: u64 = 0
+        let data: u64 = 0
+        let st = bloodpact.sys.Napi.get_cb_info_meta(env, info, mut argc, .None, mut this_arg, mut data)
+        check_status(st, "napi_get_cb_info")?
+        .Some(data)
+    } catch {
+        e => {
+            if env != 0 { throw_js_error(env, e) }
+            .None
         }
     }
 }
 
-/// Registers a JS function on the module's `exports` object under `name`, routed to `id`.
-pub fn Module.export_fn(
-    m: Module,
-    name: str,
-    id: u64,
-) needs { bloodpact.sys.Napi } fails { Error } {
-    let name_bytes = std.bytes.of_str(name)
+/// Adds `ops` to the module's exports, each routed to its position, and attaches their TypeScript
+/// declarations as the hidden property `__bloodpact`.
+pub fn register(env: u64, exports: u64, ops: Vec<Op>) -> u64 needs { bloodpact.sys.Napi } {
+    try {
+        let names: Vec<Js> = []
+        for i in 0..ops.len() {
+            export_fn(env, exports, ops[i].name, i)?
+            names.push(Js.Str { v: ops[i].name.clone() })
+        }
+        let meta = bloodpact.internal.write(env, Js.Record {
+            entries: [Entry { key: "exports", value: Js.List { items: names } }, Entry { key: "dts", value: Js.Str { v: dts(ops)? } }],
+        })?
+        let key = raw_string(env, "__bloodpact")?
+        // napi_property_descriptor: only `name` and `value` are set, so it is read-only and hidden.
+        let desc: [u64; 8] = [0, key.raw, 0, 0, 0, meta.raw, 0, 0]
+        let st = bloodpact.sys.Napi.define_properties(env, exports, std.ffi.CSize.from_u64(1), desc)
+        check_status(st, "napi_define_properties")?
+        exports
+    } catch {
+        e => { throw_js_error(env, e); 0 }
+    }
+}
+
+priv fn export_fn(env: u64, exports: u64, name: str, id: u64) needs { bloodpact.sys.Napi } fails { Error } {
+    let bytes = std.bytes.of_str(name)
     let fn_val: u64 = 0
     let cb = bloodpact.sys.Napi.dispatch_ptr()
-    let st1 = bloodpact.sys.Napi.create_function(
-        m.env,
-        name_bytes,
-        std.ffi.CSize.from_u64(name_bytes.len()),
-        cb,
-        id,
-        mut fn_val,
-    )
-    if st1 != bloodpact.sys.NAPI_OK {
-        fail Error.napi_status(st1, "napi_create_function")
-    }
-    let key_val: u64 = 0
-    let st2 = bloodpact.sys.Napi.create_string_utf8(
-        m.env,
-        name_bytes,
-        std.ffi.CSize.from_u64(name_bytes.len()),
-        mut key_val,
-    )
-    if st2 != bloodpact.sys.NAPI_OK {
-        fail Error.napi_status(st2, "napi_create_string_utf8")
-    }
-    let st3 = bloodpact.sys.Napi.set_property(m.env, m.exports, key_val, fn_val)
-    if st3 != bloodpact.sys.NAPI_OK {
-        fail Error.napi_status(st3, "napi_set_property")
-    }
-}
-
-/// Shared job payload for libuv threadpool `i64 -> i64` async work (`std.Portable + std.Storable`).
-@derive(Copy)
-pub struct AsyncI64Job {
-    pub deferred: u64
-    pub work: u64
-    pub op_id: u64
-    pub input: i64
-    pub output: i64
-    /// False when the work crashed before producing `output`.
-    pub done: bool = false
-}
-
-/// Runs inside `@c_fn("bloodpact_async_i64_exec")` on a libuv worker thread (no N-API calls allowed).
-pub fn handle_async_i64(data: u64, compute: (u64, i64) -> i64) {
-    let .Some(job) = std.hot.try_with_box_mut<AsyncI64Job, AsyncI64Job>(data) { mut job => job } else { return }
-    // Runs outside the box so that a crash leaves it readable.
-    let output = compute(job.op_id, job.input)
-    let _ = std.hot.try_with_box_mut<AsyncI64Job, ()>(data) { mut job =>
-        job.output = output
-        job.done = true
-    }
-}
-
-/// Runs inside `@c_fn("bloodpact_async_i64_complete")` on the JS main thread to resolve/reject the Promise.
-pub fn complete_async_i64(env: u64, status: i32, data: u64) needs { bloodpact.sys.Napi } {
-    let .Some(job) = std.hot.try_box_into_inner<AsyncI64Job>(data) else {
-        return
-    }
-    if status == bloodpact.sys.NAPI_OK && job.done {
-        let val: u64 = 0
-        let _s1 = bloodpact.sys.Napi.create_int64(env, job.output, mut val)
-        let _s2 = bloodpact.sys.Napi.resolve_deferred(env, job.deferred, val)
-    } else {
-        let msg_bytes = std.bytes.of_str(if status == bloodpact.sys.NAPI_OK { "Async work crashed" } else { "Async work failed with status $status" })
-        let msg_val: u64 = 0
-        let _s1 = bloodpact.sys.Napi.create_string_utf8(
-            env, msg_bytes, std.ffi.CSize.from_u64(msg_bytes.len()), mut msg_val,
-        )
-        let err_val: u64 = 0
-        let _s2 = bloodpact.sys.Napi.create_error(env, 0, msg_val, mut err_val)
-        let _s3 = bloodpact.sys.Napi.reject_deferred(env, job.deferred, err_val)
-    }
-    if job.work != 0 {
-        let _s4 = bloodpact.sys.Napi.delete_async_work(env, job.work)
-    }
-}
-
-/// Initializes a Node-API module by running `setup` with a `Module` builder.
-pub fn init(
-    env: u64,
-    exports: u64,
-    setup: Module -> Result<(), Error>,
-) -> u64 needs { bloodpact.sys.Napi } {
-    let m = Module { env: env, exports: exports }
-    match setup(m) {
-        .Ok(_) => exports
-        .Err(e) => {
-            throw_js_error(env, e)
-            0
-        }
-    }
+    let made = bloodpact.sys.Napi.create_function(env, bytes, std.ffi.CSize.from_u64(bytes.len()), cb, id, mut fn_val)
+    check_status(made, "napi_create_function")?
+    let key = raw_string(env, name)?
+    check_status(bloodpact.sys.Napi.set_property(env, exports, key.raw, fn_val), "napi_set_property")?
 }

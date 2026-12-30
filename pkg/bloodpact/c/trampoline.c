@@ -16,17 +16,6 @@ extern int32_t napi_create_async_work(uint64_t env, uint64_t resource, uint64_t 
 extern int32_t napi_queue_async_work(uint64_t env, uint64_t work);
 extern int32_t napi_delete_async_work(uint64_t env, uint64_t work);
 
-__attribute__((weak)) void bloodpact_async_i64_exec(uint64_t env, uint64_t data) {
-    (void)env;
-    (void)data;
-}
-
-__attribute__((weak)) void bloodpact_async_i64_complete(uint64_t env, int32_t status, uint64_t data) {
-    (void)env;
-    (void)status;
-    (void)data;
-}
-
 // A Blood trap makes an exported function return 0, which JS would see as `undefined`.
 static uint64_t guarded_dispatch(uint64_t env, uint64_t info) {
     uint64_t out = bloodpact_dispatch(env, info);
@@ -40,20 +29,7 @@ uint64_t bloodpact_dispatch_ptr(void) {
     return (uint64_t)(uintptr_t)&guarded_dispatch;
 }
 
-static void i64_exec(uint64_t env, uint64_t data) {
-    (void)blood_thread_enter();
-    bloodpact_async_i64_exec(env, data);
-}
-
-uint64_t bloodpact_async_i64_exec_ptr(void) {
-    return (uint64_t)(uintptr_t)&i64_exec;
-}
-
-uint64_t bloodpact_async_i64_complete_ptr(void) {
-    return (uint64_t)(uintptr_t)&bloodpact_async_i64_complete;
-}
-
-// Async operations reuse `bloodpact_dispatch`, so addons need no extra entry points. Node never
+// Async functions reuse `bloodpact_dispatch`, so addons need no extra entry points. Node never
 // passes a null env or info: env 0 runs the job in `info` on a worker, info 0 settles its promise.
 typedef struct {
     uint64_t job;

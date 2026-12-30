@@ -20,8 +20,6 @@ pub const NAPI_UINT8_ARRAY: i32 = 1
 pub extern service Napi {
     // --- Dispatch trampoline & safe memory helper ---
     fn dispatch_ptr() -> std.ffi.CFn<fn(u64, u64) -> u64> = "bloodpact_dispatch_ptr"
-    fn async_i64_exec_ptr() -> std.ffi.CFn<fn(u64, u64) -> ()> = "bloodpact_async_i64_exec_ptr"
-    fn async_i64_complete_ptr() -> std.ffi.CFn<fn(u64, i32, u64) -> ()> = "bloodpact_async_i64_complete_ptr"
     fn memcpy_from_raw(@ptr mut dst: [u8], src_addr: u64, len: std.ffi.CSize) = "bloodpact_memcpy"
 
     // --- Async operations (see c/trampoline.c) ---
@@ -153,25 +151,12 @@ pub extern service Napi {
 
     fn get_value_external(env: u64, val: u64, mut out_data: u64) -> i32 = "napi_get_value_external"
 
-    // --- Promises & libuv async work ---
+    // --- Promises ---
     fn create_promise(env: u64, mut deferred: u64, mut promise: u64) -> i32 = "napi_create_promise"
     fn resolve_deferred(env: u64, deferred: u64, resolution: u64) -> i32 = "napi_resolve_deferred"
     fn reject_deferred(env: u64, deferred: u64, rejection: u64) -> i32 = "napi_reject_deferred"
     fn create_error(env: u64, code: u64, msg: u64, mut out: u64) -> i32 = "napi_create_error"
     fn create_type_error(env: u64, code: u64, msg: u64, mut out: u64) -> i32 = "napi_create_type_error"
-
-    fn create_async_work(
-        env: u64,
-        async_resource: u64,
-        async_resource_name: u64,
-        execute: std.ffi.CFn<fn(u64, u64) -> ()>,
-        complete: std.ffi.CFn<fn(u64, i32, u64) -> ()>,
-        data: u64,
-        mut out_work: u64,
-    ) -> i32 = "napi_create_async_work"
-
-    fn queue_async_work(env: u64, work: u64) -> i32 = "napi_queue_async_work"
-    fn delete_async_work(env: u64, work: u64) -> i32 = "napi_delete_async_work"
 
     fn define_properties(env: u64, obj: u64, count: std.ffi.CSize, @ptr props: [u64]) -> i32 = "napi_define_properties"
 
