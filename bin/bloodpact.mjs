@@ -320,7 +320,9 @@ async function cmdBuild(argv) {
     ];
     const libPath = libCandidates.find((p) => existsSync(p));
     if (libPath) {
-      const exports = core.scanExports(readFileSync(libPath, "utf8"));
+      // Addons built with `@derive(bloodpact.Api)` describe their own exports and types.
+      const typed = require(outPath).__bloodpact;
+      const exports = typed?.exports ?? core.scanExports(readFileSync(libPath, "utf8"));
       const outDir = dirname(outPath);
       const usePlatformLoader = Boolean(flags.targetName || bpCfg.packagePrefix || bpCfg.targets);
       if (usePlatformLoader) {
@@ -330,7 +332,7 @@ async function cmdBuild(argv) {
         const relAddon = `./${relative(outDir, outPath)}`;
         writeFileSync(join(outDir, "index.mjs"), core.generateEsmWrapper(relAddon, exports));
       }
-      writeFileSync(join(outDir, "index.d.ts"), core.generateDts(exports));
+      writeFileSync(join(outDir, "index.d.ts"), typed?.dts ?? core.generateDts(exports));
       console.log(`ok: generated index.mjs and index.d.ts (${exports.length} exports)`);
     }
   }

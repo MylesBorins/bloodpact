@@ -39,6 +39,8 @@ pub enum Error {
     Message { text: str }
     Type { text: str }
     NapiStatus { status: i32, context: str }
+    /// A failure an exported operation declares, thrown as a `BloodError`.
+    Thrown { path: str, value: Js }
 }
 
 pub fn Error.message(text: str) -> Error {

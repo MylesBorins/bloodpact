@@ -151,7 +151,10 @@ pub extern service Napi {
     fn queue_async_work(env: u64, work: u64) -> i32 = "napi_queue_async_work"
     fn delete_async_work(env: u64, work: u64) -> i32 = "napi_delete_async_work"
 
+    fn define_properties(env: u64, obj: u64, count: std.ffi.CSize, @ptr props: [u64]) -> i32 = "napi_define_properties"
+
     // --- Errors ---
+    fn throw_value(env: u64, error: u64) -> i32 = "napi_throw"
     fn throw_error(
         env: u64,
         code: Option<std.ffi.CStr>,

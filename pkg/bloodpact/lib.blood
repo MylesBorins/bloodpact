@@ -34,6 +34,9 @@ priv fn throw_js_error(env: u64, err: Error) needs { bloodpact.sys.Napi } {
                 }
                 let _s = bloodpact.sys.Napi.throw_error(env, .None, cmsg)
             }
+            .Thrown { path, value } => throw_failure(env, path, value) catch {
+                e => throw_js_error(env, e)
+            }
         }
     }
 }
