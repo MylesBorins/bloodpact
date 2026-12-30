@@ -13,8 +13,8 @@ Orientation, invariants, and workflow rules for contributors and AI agents worki
   - `pkg/core`: Self-hosted Blood addon powering the CLI (`manifest.blood` manifest parser, ESM generator; `distribute.blood` platform-aware loader, per-target `package.json`, and CI/Release workflow generators).
 - `bin/bloodpact.mjs`: Thin zero-dependency Node ESM bootstrapper (`new`, `build`, `init-ci`, `bootstrap-npm`, `prepublish`, `check`, `test`, `clean`). Knows the build primitive (generated entry file, `blood build --emit staticlib`, platform `cc -shared` linking), bootstraps `.bloodpact/core.node` on first run, and delegates CLI logic to `pkg/core`.
 - `skills/bloodpact`: Bundled Agent Skill (`SKILL.md` + `references/api.md`) shipped in the npm package and installable via `npx skills add MylesBorins/bloodpact`.
-- `test/bloodpact.test.mjs`: Node integration tests and end-to-end CLI tests (`new`, `build --target-name`, `prepublish`, `bootstrap-npm --dry-run`, `init-ci`).
-- `fixtures`: `types.blood`, an addon that uses every kind of type, and `types.mts`, TypeScript that its declarations must accept or reject.
+- `test`: Node tests, one file per topic so that they run in parallel: `core`, `exports`, `refusals` (declarations the build rejects), `addons` (several files or packages), `docs` and `cli`.
+- `fixtures`: `types.blood`, an addon that uses every kind of type, and `types.mts`, TypeScript that its declarations must accept or reject. `addon.mjs` has the helpers that build temporary addons.
 - `docs/specs`: Design documents.
 
 ## Invariants
@@ -47,7 +47,7 @@ For Blood language/stdlib reference, run `blood guide`, `blood guide std`, `bloo
 
 ## Git, PR, and release workflow
 
-1. **Branch + PR flow:** Always work on a feature branch, push, open a PR, wait for 3-platform CI (`macos-15`, `ubuntu-24.04`, `ubuntu-24.04-arm`) to pass, then merge. Do not push directly to `main`.
+1. **Branch + PR flow:** Always work on a feature branch, push, open a PR, wait for CI to pass on `macos-15`, `ubuntu-24.04` and `ubuntu-24.04-arm` with Node 22, 24 and 26, then merge. Do not push directly to `main`.
 2. **Separate version bumps:** Keep feature and fix commits separate from version-bump commits. Releases are cut with `npm version <patch|minor|major>` (signed tags) and published automatically to npm via OIDC Trusted Publishing on `v*` tags.
 3. **Docs style:** Keep `README.md`, `AGENTS.md`, and `skills/bloodpact/SKILL.md` plain, direct, and self-contained (no em-dashes, no unnecessary comparisons to other languages' binding frameworks). Keep `skills/bloodpact/` in sync when changing CLI flags or `bloodpact.Node` ops. Tests build the Blood examples in the docs and check that commands, options and ops are listed.
 
