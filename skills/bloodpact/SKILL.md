@@ -32,40 +32,29 @@ blood pkg lock
 
 ### 2. Declare the exports
 
-Declare the addon as a service with `@derive(bloodpact.Api)`. Add an export by adding a function to the service and its layer. The two entry points never change.
+Put `@derive(bloodpact.Export)` above each `pub fn` to export. Nothing else is needed: do not write entry points, registration, or annotations on structs and enums.
 
 ```blood
 namespace my_addon
 
-@derive(bloodpact.Api)
-pub service Addon {
-    /// Greets someone by name.
-    fn greet(name: str) -> str
-    fn add(a: i32, b: i32) -> i32
-}
+/// Greets someone by name.
+@derive(bloodpact.Export)
+pub fn greet(name: str) -> str { "Hello from Blood, $name!" }
 
-pub layer Addon.Live: Addon {
-    fn greet(name: str) -> str { "Hello from Blood, $name!" }
-    fn add(a: i32, b: i32) -> i32 { a + b }
-}
-
-@c_fn("bloodpact_dispatch")
-pub fn dispatch(env: u64, info: u64) -> u64 {
-    provide { bloodpact.sys.Napi, Addon.Live } { Addon.Node.dispatch(env, info) }
-}
-
-@export("napi_register_module_v1")
-pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
-    provide { bloodpact.sys.Napi } { Addon.Node.register(env, exports) }
-}
+@derive(bloodpact.Export)
+pub fn add(a: i32, b: i32) -> i32 { a + b }
 ```
 
-- Structs and enums that cross to JavaScript need `@derive(bloodpact.Data)`.
-- Declare expected failures as `fails { MyFailure }`, where `MyFailure` derives `bloodpact.Data`. JavaScript gets a `BloodError` with `type` and `value`.
-- Mark slow functions `@bloodpact.async` to run them on libuv's thread pool and return a `Promise`. They cannot use `bloodpact.Value` or `bloodpact.Node`.
+- Use `@derive(bloodpact.Async)` instead for slow functions. They run on libuv's thread pool, return a `Promise`, and cannot use `bloodpact.Value` or `bloodpact.Node`.
+- When wrapping a library, use its types directly in signatures. Declare your own only to give JavaScript better names or fewer fields.
+- For options, take a struct and give fields defaults. JavaScript callers can omit those fields.
+- Check arguments with refined types, such as `pub type Size = u32 where self > 0`, instead of code in the function.
+- Enum variants are `camelCase` strings in JavaScript, such as `"pixelLimit"`. Variants with fields are objects tagged with `$`.
+- Declare expected failures with `fails { MyError }`. JavaScript gets a `BloodError` with `code`, `type` and `value`. Doc comments on variants become error messages.
+- Functions can declare `needs`. `std.sys` services get the host, and any other service `S` gets its `default` layer or else `S.Live`, created for each call. The layer cannot take parameters.
 - A crash in Blood code, such as integer overflow, throws an `Error` with `code: "ERR_BLOOD_TRAP"`.
 - Prefer `u32`, `i32` or `f64` for everyday numbers. `i64` and `u64` are `bigint` in JavaScript.
-- Maps, tuples and recursive types cannot cross. The build names the argument that needs changing.
+- Maps, recursive types, nested `Option`s and structs with private fields cannot cross. The build names the argument that needs changing.
 
 For the type table, the `bloodpact.Node` op list, and owned native structs (`std.hot` + `External`), read [references/api.md](references/api.md).
 
@@ -74,13 +63,13 @@ For the type table, the `bloodpact.Node` op list, and owned native structs (`std
 ```bash
 npx bloodpact check
 blood lint
-npx bloodpact build --target-name --esm
+npx bloodpact build --target-name
 npx bloodpact test
 ```
 
 - Pure Blood unit tests run via `blood test --engine vm` (handled automatically by `bloodpact test`), because `_napi_*` symbols only exist inside the `node` process.
 - `npx bloodpact clean` removes `.bloodpact/` build artifacts.
-- `--target-name --esm` outputs `<binaryName>.<triple>.node`, a platform-aware `index.mjs` loader, and `index.d.ts`.
+- `--target-name` outputs `<binaryName>.<triple>.node`, a platform-aware `index.mjs` loader, and `index.d.mts`.
 
 ### 4. Ship prebuilt binaries via `optionalDependencies` + OIDC
 
@@ -110,5 +99,5 @@ npx bloodpact test
 
 - **Do not commit `optionalDependencies` stamped by `bloodpact prepublish`.** `prepublish` runs in the CI `publish` job right before `npm publish`; committing unpublished platform package versions breaks `npm ci`.
 - **Use a distinct Blood package name if wrapping a first-party Blood library.** For example, when wrapping `image`, name the Blood package `image_blood` in `package.blood` (with `bloodpact.binaryName: "image_blood"`) to avoid colliding with the `image` namespace.
-- **Avoid `@c_fn` with `provide` inside fetched packages.** Keep `@c_fn` entry points in the root consumer package.
-- **`std.hot` payloads must be `Storable`.** Stored closures cannot be placed in `std.hot`; use integer IDs to choose what to run. `@bloodpact.async` functions need none of this.
+- **Do not commit `bloodpact_entry.blood`.** `bloodpact build` writes it next to `lib.blood` and removes it afterwards. Only a build that is killed outright can leave it behind; the next build replaces it.
+- **`std.hot` payloads must be `Storable`.** Stored closures cannot be placed in `std.hot`; use integer IDs to choose what to run. `@derive(bloodpact.Async)` functions need none of this.

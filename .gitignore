@@ -2,3 +2,4 @@
 *.node
 *.a
 node_modules/
+bloodpact_entry.blood

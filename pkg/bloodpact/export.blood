@@ -1,0 +1,691 @@
+namespace bloodpact
+
+/// A declared failure of an export.
+pub struct Failure { pub path: str, pub shape: Shape }
+
+/// One exported function, as `register` and the TypeScript writer see it.
+pub struct Op {
+    pub name: str
+    pub doc: str
+    pub params: Vec<Slot>
+    pub result: Shape
+    pub fails: Vec<Failure>
+    pub is_async: bool
+}
+
+/// Exports a function to JavaScript: `@derive(bloodpact.Export) pub fn add(a: u32, b: u32) -> u32`.
+/// Structs and enums in its signature convert by their fields, whichever package they come from.
+@deriver(
+    bloodpact.derive_export,
+    outputs: ["fn {T}.node", "fn {T}.node_op"],
+    uses: [
+        bloodpact.internal.leaf_shape, bloodpact.internal.list_shape, bloodpact.internal.opt_shape,
+        bloodpact.internal.tuple_shape, bloodpact.internal.record_shape, bloodpact.internal.union_shape,
+        bloodpact.internal.slot, bloodpact.internal.case, bloodpact.internal.leaf_js,
+        bloodpact.internal.undefined_js, bloodpact.internal.list_js, bloodpact.internal.record_js,
+        bloodpact.internal.entry, bloodpact.internal.case_js, bloodpact.internal.leaf_of,
+        bloodpact.internal.is_undefined, bloodpact.internal.some, bloodpact.internal.none,
+        bloodpact.internal.empty, bloodpact.internal.push, bloodpact.internal.case_name,
+        bloodpact.internal.bad_case, bloodpact.internal.bad_value, bloodpact.internal.parts,
+        bloodpact.internal.take, bloodpact.internal.op, bloodpact.internal.failure,
+        bloodpact.internal.args, bloodpact.internal.reply, bloodpact.internal.thrown,
+        bloodpact.internal.throw, bloodpact.internal.spawn, bloodpact.internal.job_args,
+        bloodpact.internal.job_done, bloodpact.internal.job_failed,
+        bloodpact.Value, bloodpact.Error, bloodpact.Js, bloodpact.Entry, bloodpact.Op,
+        bloodpact.Node, bloodpact.sys.Napi, std.Vec,
+    ],
+)
+pub trait Export {}
+
+/// Like `Export`, but the function runs on libuv's thread pool and JavaScript gets a `Promise`.
+@deriver(
+    bloodpact.derive_async,
+    outputs: ["fn {T}.node", "fn {T}.node_op"],
+    uses: [
+        bloodpact.internal.leaf_shape, bloodpact.internal.list_shape, bloodpact.internal.opt_shape,
+        bloodpact.internal.tuple_shape, bloodpact.internal.record_shape, bloodpact.internal.union_shape,
+        bloodpact.internal.slot, bloodpact.internal.case, bloodpact.internal.leaf_js,
+        bloodpact.internal.undefined_js, bloodpact.internal.list_js, bloodpact.internal.record_js,
+        bloodpact.internal.entry, bloodpact.internal.case_js, bloodpact.internal.leaf_of,
+        bloodpact.internal.is_undefined, bloodpact.internal.some, bloodpact.internal.none,
+        bloodpact.internal.empty, bloodpact.internal.push, bloodpact.internal.case_name,
+        bloodpact.internal.bad_case, bloodpact.internal.bad_value, bloodpact.internal.parts,
+        bloodpact.internal.take, bloodpact.internal.op, bloodpact.internal.failure,
+        bloodpact.internal.args, bloodpact.internal.reply, bloodpact.internal.thrown,
+        bloodpact.internal.throw, bloodpact.internal.spawn, bloodpact.internal.job_args,
+        bloodpact.internal.job_done, bloodpact.internal.job_failed,
+        bloodpact.Value, bloodpact.Error, bloodpact.Js, bloodpact.Entry, bloodpact.Op,
+        bloodpact.Node, bloodpact.sys.Napi, std.Vec,
+    ],
+)
+pub trait Async {}
+
+pub fn bloodpact.internal.op(
+    name: str,
+    doc: str,
+    move params: Vec<Slot>,
+    move result: Shape,
+    move fails: Vec<Failure>,
+    is_async: bool,
+) -> Op {
+    Op { name: name.clone(), doc: doc.clone(), params, result, fails, is_async }
+}
+
+pub fn bloodpact.internal.failure(path: str, move shape: Shape) -> Failure { Failure { path: path.clone(), shape } }
+
+// --- Deriver ---
+
+/// State for one derived function.
+@derive(Copy)
+priv struct Gen { next: u64, depth: u64, is_async: bool }
+
+priv fn refuse(at: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: at.clone(), reason: reason.clone() }
+}
+
+priv fn helper(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } {
+    std.meta.declared_use(s, "bloodpact.internal.$name")?
+}
+
+priv fn js_type(s: std.meta.Schema, mut b: std.meta.Builder) -> std.meta.Ty fails { std.meta.Refused } {
+    std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "bloodpact.Js")?, args: [] })
+}
+
+priv fn vec_of(s: std.meta.Schema, mut b: std.meta.Builder, item: std.meta.Ty) -> std.meta.Ty fails { std.meta.Refused } {
+    std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.Vec")?, args: [item] })
+}
+
+priv fn fresh(mut g: Gen, what: str) -> str {
+    g.next += 1
+    "bp_${what}_${g.next}"
+}
+
+/// Names that cannot be a JavaScript export or parameter.
+priv const RESERVED: str = " arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield "
+
+priv fn check_name(name: str, at: str) fails { std.meta.Refused } {
+    if RESERVED.contains(" $name ") { fail refuse(at, "`$name` is a reserved word in JavaScript; rename it") }
+}
+
+/// Refuses a second name that is the same in JavaScript, such as `a_b` and `aB`.
+priv fn check_unique(mut taken: Vec<str>, name: str, at: str) fails { std.meta.Refused } {
+    if taken.contains(name) { fail refuse(at, "another name here is also `$name` in JavaScript; rename one") }
+    taken.push(name.clone())
+}
+
+/// How a type crosses.
+priv enum Form {
+    Leaf
+    /// Any run of items. Only a `Vec` can be built from JavaScript.
+    List { item: std.meta.Ty, is_vec: bool }
+    Opt { item: std.meta.Ty }
+    Tuple { items: Vec<std.meta.Ty> }
+    Refined { def: std.meta.Def, refined: std.meta.Refined }
+    Struct { def: std.meta.Def, args: Vec<std.meta.Ty>, fields: Vec<std.meta.Field> }
+    Enum { def: std.meta.Def, args: Vec<std.meta.Ty>, variants: Vec<std.meta.Variant> }
+}
+
+priv fn is_byte(b: std.meta.Builder, ty: std.meta.Ty) -> bool {
+    b.types[ty.id] is .Scalar { kind } && kind is .U8
+}
+
+priv fn form_of(s: std.meta.Schema, mut b: std.meta.Builder, g: Gen, ty: std.meta.Ty, at: str) -> Form fails { std.meta.Refused } {
+    if g.depth > 24 { fail refuse(at, "recursive types cannot cross to JavaScript") }
+    let node = b.types[ty.id].clone()
+    match node {
+        .Unit | .Bool | .Str => Form.Leaf
+        .Scalar { kind } => {
+            if kind is .F16 { fail refuse(at, "this number type cannot cross to JavaScript") }
+            Form.Leaf
+        }
+        .Slice { elem } | .Array { elem, .. } => Form.List { item: elem, is_vec: false }
+        .Tuple { items } => Form.Tuple { items }
+        .Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            let origin = if info.generic_path.is_empty() { info.path.clone() } else { info.generic_path.clone() }
+            let params = if args.is_empty() { info.type_args.clone() } else { args }
+            if origin == "bloodpact.Value" {
+                if g.is_async { fail refuse(at, "`bloodpact.Value` cannot be used in an async function, which runs off the JavaScript thread") }
+                return Form.Leaf
+            }
+            if origin == "std.Vec" { return if is_byte(b, params[0]) { Form.Leaf } else { Form.List { item: params[0], is_vec: true } } }
+            if origin == "std.Option" {
+                if b.types[params[0].id] is .Named { def: inner, .. } {
+                    let i = std.meta.def_info(s, inner)
+                    if i.path == "std.Option" || i.generic_path == "std.Option" {
+                        fail refuse(at, "JavaScript cannot tell the two levels of a nested `Option` apart")
+                    }
+                }
+                return Form.Opt { item: params[0] }
+            }
+            if origin.starts_with("std.") && !params.is_empty() {
+                fail refuse(at, "`$origin` cannot cross to JavaScript; use a `Vec` or a struct")
+            }
+            let shape = if info.generic_path.is_empty() { std.meta.instantiated_shape(mut b, s, def, params) } else { info.shape.clone() }
+            match shape {
+                .Struct { linear: false, fields } => {
+                    for f in fields { if f.private { fail refuse(at, "`$origin` has a private field, `${f.name}`; return a struct with public fields") } }
+                    Form.Struct { def, args: params, fields }
+                }
+                .Enum { linear: false, variants } => Form.Enum { def, args: params, variants }
+                .Refined { refined } => Form.Refined { def, refined: refined.clone() }
+                _ => fail refuse(at, "`$origin` cannot cross to JavaScript")
+            }
+        }
+        _ => fail refuse(at, "this type cannot cross to JavaScript")
+    }
+}
+
+/// A type argument's part of a generic type's TypeScript name: `Page<Item>` is `PageItem`.
+priv fn label(s: std.meta.Schema, b: std.meta.Builder, ty: std.meta.Ty) -> str {
+    match b.types[ty.id] {
+        .Str => "String"
+        .Bool => "Boolean"
+        .Scalar { .. } => "Number"
+        .Named { def, args } => {
+            let out = std.meta.def_info(s, def).name
+            for a in args { out.push(label(s, b, a)) }
+            out
+        }
+        _ => "Value"
+    }
+}
+
+/// `fields[i]`'s property name. Positional fields are `_0`, `_1` and so on.
+priv fn field_key(fields: Vec<std.meta.Field>, i: u64) -> str {
+    if std.meta.is_positional(fields.view_of()) { return "_$i" }
+    bloodpact.internal.camel(fields[i].name)
+}
+
+priv fn slots_of(s: std.meta.Schema, mut b: std.meta.Builder, mut g: Gen, fields: Vec<std.meta.Field>, at: str) -> Vec<std.meta.Expr> fails { std.meta.Refused } {
+    let slot = helper(s, "slot")?
+    let out: Vec<std.meta.Expr> = []
+    let keys: Vec<str> = []
+    for i in 0..fields.len() {
+        let key = field_key(fields, i)
+        let f = fields[i]
+        let here = "$at.${f.name}"
+        check_unique(mut keys, key, here)?
+        let of = shape_expr(s, mut b, mut g, f.ty, here)?
+        let has_default = !(f.default is .Required)
+        out.push(quote { $slot($key, $of, $has_default, $(f.doc)) })
+    }
+    out
+}
+
+/// An expression for `ty`'s `Shape`.
+priv fn shape_expr(s: std.meta.Schema, mut b: std.meta.Builder, mut g: Gen, ty: std.meta.Ty, at: str) -> std.meta.Expr fails { std.meta.Refused } {
+    g.depth += 1
+    let out = match form_of(s, mut b, g, ty, at)? {
+        .Leaf => { let f = helper(s, "leaf_shape")?; quote { $f::<$ty>() } }
+        .List { item, .. } => {
+            if is_byte(b, item) {
+                let bytes = vec_of(s, mut b, item)?
+                let f = helper(s, "leaf_shape")?
+                quote { $f::<$bytes>() }
+            } else {
+                let of = shape_expr(s, mut b, mut g, item, at)?
+                let f = helper(s, "list_shape")?
+                quote { $f($of) }
+            }
+        }
+        .Opt { item } => {
+            let of = shape_expr(s, mut b, mut g, item, at)?
+            let f = helper(s, "opt_shape")?
+            quote { $f($of) }
+        }
+        .Tuple { items } => {
+            let of: Vec<std.meta.Expr> = []
+            for t in items { of.push(shape_expr(s, mut b, mut g, t, at)?) }
+            let f = helper(s, "tuple_shape")?
+            quote { $f([..$of]) }
+        }
+        .Refined { refined, .. } => shape_expr(s, mut b, mut g, refined.base, at)?
+        .Struct { def, args, fields } => {
+            let info = std.meta.def_info(s, def)
+            let slots = slots_of(s, mut b, mut g, fields, at)?
+            let name = info.name.clone()
+            for a in args { name.push(label(s, b, a)) }
+            let path = "${info.path}$name"
+            if args.is_empty() { path = info.path.clone() }
+            let f = helper(s, "record_shape")?
+            quote { $f($name, $path, $(info.doc), [..$slots]) }
+        }
+        .Enum { def, args, variants } => {
+            let info = std.meta.def_info(s, def)
+            let case_fn = helper(s, "case")?
+            let cases: Vec<std.meta.Expr> = []
+            let taken: Vec<str> = []
+            for v in variants {
+                let js_name = bloodpact.internal.variant_name(v.name)
+                check_unique(mut taken, js_name, "$at.${v.name}")?
+                let slots = slots_of(s, mut b, mut g, v.fields, at)?
+                cases.push(quote { $case_fn($js_name, [..$slots]) })
+            }
+            let name = info.name.clone()
+            for a in args { name.push(label(s, b, a)) }
+            let path = "${info.path}$name"
+            if args.is_empty() { path = info.path.clone() }
+            let f = helper(s, "union_shape")?
+            quote { $f($name, $path, $(info.doc), [..$cases]) }
+        }
+    }
+    g.depth -= 1
+    out
+}
+
+/// A pattern binding each field to `prefix` plus its name.
+priv fn bind_all(mut b: std.meta.Builder, def: std.meta.Def, variant: Option<str>, prefix: str, fields: Vec<std.meta.Field>) -> std.meta.Pat {
+    if variant is .Some(name) { return std.meta.variant_bind_pat(mut b, def, name, prefix, fields) }
+    let pats: Vec<std.meta.PatField> = []
+    for f in fields {
+        pats.push(std.meta.PatField { name: f.name.clone(), pat: std.meta.bind_pat(mut b, prefix.concat(f.name)) })
+    }
+    std.meta.push_pat(mut b, .Struct { ty: def, fields: pats })
+}
+
+priv fn entries_of(s: std.meta.Schema, mut b: std.meta.Builder, mut g: Gen, fields: Vec<std.meta.Field>, prefix: str, at: str) -> Vec<std.meta.Expr> fails { std.meta.Refused } {
+    let entry = helper(s, "entry")?
+    let out: Vec<std.meta.Expr> = []
+    for i in 0..fields.len() {
+        let key = field_key(fields, i)
+        let value = write_expr(s, mut b, mut g, fields[i].ty, prefix.concat(fields[i].name), at)?
+        out.push(quote { $entry($key, $value) })
+    }
+    out
+}
+
+priv fn move_local(mut b: std.meta.Builder, name: str) -> std.meta.Expr {
+    let v = std.meta.local(mut b, name)
+    std.meta.push_expr(mut b, .Move { value: v })
+}
+
+/// `for x in move seq { each }`, collecting into a `Vec<ty>`.
+priv fn collect(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    mut g: Gen,
+    from_ty: std.meta.Ty,
+    access: std.meta.Convention,
+    seq: std.meta.Expr,
+    binder: str,
+    ty: std.meta.Ty,
+    each: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let empty = helper(s, "empty")?
+    let push = helper(s, "push")?
+    let name = fresh(mut g, "out")
+    let out = std.meta.local(mut b, name)
+    let body = quote { $push::<$ty>(mut $out, $each) }
+    let binder_pat = std.meta.bind_pat(mut b, binder)
+    let each_loop = std.meta.push_expr(mut b, .For {
+        each: std.meta.ForExpr { ty: from_ty, source: .Seq { access, seq }, else_body: .None, binder: binder_pat, body },
+    })
+    let vec_ty = vec_of(s, mut b, ty)?
+    let done = std.meta.local(mut b, name)
+    std.meta.seq(mut b, [
+        std.meta.Step.Let { name: name.clone(), ty: vec_ty, value: quote { $empty::<$ty>() } },
+        std.meta.Step.Do { expr: each_loop },
+    ], done)
+}
+
+/// An expression turning the local `from`, a `ty`, into `Js`.
+priv fn write_expr(s: std.meta.Schema, mut b: std.meta.Builder, mut g: Gen, ty: std.meta.Ty, from: str, at: str) -> std.meta.Expr fails { std.meta.Refused } {
+    g.depth += 1
+    let v = std.meta.local(mut b, from)
+    let out = match form_of(s, mut b, g, ty, at)? {
+        .Leaf => { let f = helper(s, "leaf_js")?; quote { $f::<$ty>(move $v) } }
+        .List { item, is_vec } => {
+            let x = fresh(mut g, "x")
+            let js_ty = js_type(s, mut b)?
+            if is_byte(b, item) {
+                let xv = std.meta.local(mut b, x)
+                let bytes = collect(s, mut b, mut g, item, .Read, v, x, item, xv)?
+                let bytes_ty = vec_of(s, mut b, item)?
+                let f = helper(s, "leaf_js")?
+                quote { $f::<$bytes_ty>($bytes) }
+            } else {
+                let each = write_expr(s, mut b, mut g, item, x, at)?
+                let items = collect(s, mut b, mut g, item, if is_vec { .Move } else { .Read }, v, x, js_ty, each)?
+                let f = helper(s, "list_js")?
+                quote { $f($items) }
+            }
+        }
+        .Opt { item } => {
+            let x = fresh(mut g, "x")
+            let some = write_expr(s, mut b, mut g, item, x, at)?
+            let none = helper(s, "undefined_js")?
+            let scrut = move_local(mut b, from)
+            let .Named { def, .. } = b.types[ty.id].clone() else { fail refuse(at, "expected an `Option`") }
+            let bound = std.meta.bind_pat(mut b, x)
+            let arms: Vec<std.meta.MatchArm> = [
+                std.meta.arm(mut b, std.meta.push_pat(mut b, .Variant { ty: def, variant: "Some", fields: [std.meta.PatField { name: "value", pat: bound }] }), some),
+                std.meta.arm(mut b, std.meta.wild_pat(mut b), quote { $none() }),
+            ]
+            std.meta.push_expr(mut b, .Match { scrutinee: scrut, arms })
+        }
+        .Tuple { items } => {
+            let names: Vec<str> = []
+            let parts: Vec<std.meta.Expr> = []
+            for t in items {
+                let x = fresh(mut g, "x")
+                parts.push(write_expr(s, mut b, mut g, t, x, at)?)
+                names.push(x)
+            }
+            let f = helper(s, "list_js")?
+            let scrut = move_local(mut b, from)
+            std.meta.tuple_bind(mut b, names, scrut, quote { $f([..$parts]) })
+        }
+        .Refined { refined, .. } => {
+            let raw = fresh(mut g, "raw")
+            let inner = write_expr(s, mut b, mut g, refined.base, raw, at)?
+            std.meta.let_expr(mut b, raw, refined.base, v, inner)
+        }
+        .Struct { .. } | .Enum { .. } => {
+            let arms = [std.meta.arm(mut b, w.pat, w.js) for w in written_rows(s, mut b, mut g, ty, at)?]
+            let scrut = move_local(mut b, from)
+            std.meta.push_expr(mut b, .Match { scrutinee: scrut, arms })
+        }
+    }
+    g.depth -= 1
+    out
+}
+
+/// One struct, or one variant of an enum, taken apart: the pattern, its `Js`, and its error text.
+priv struct Row { pat: std.meta.Pat, js: std.meta.Expr, code: str, text: str }
+
+priv fn first_line(doc: str) -> str {
+    for line in doc.lines() { if !line.trim().is_empty() { return line.trim().clone() } }
+    ""
+}
+
+priv fn written_rows(s: std.meta.Schema, mut b: std.meta.Builder, mut g: Gen, ty: std.meta.Ty, at: str) -> Vec<Row> fails { std.meta.Refused } {
+    let out: Vec<Row> = []
+    match form_of(s, mut b, g, ty, at)? {
+        .Struct { def, fields, .. } => {
+            let prefix = fresh(mut g, "f").concat("_")
+            let entries = entries_of(s, mut b, mut g, fields, prefix, at)?
+            let record = helper(s, "record_js")?
+            let name = std.meta.def_info(s, def).name
+            out.push(Row {
+                pat: bind_all(mut b, def, .None, prefix, fields), js: quote { $record([..$entries]) },
+                code: bloodpact.internal.variant_name(name), text: bloodpact.internal.words(name),
+            })
+        }
+        .Enum { def, variants, .. } => {
+            let case_js = helper(s, "case_js")?
+            for v in variants {
+                let prefix = fresh(mut g, "f").concat("_")
+                let entries = entries_of(s, mut b, mut g, v.fields, prefix, at)?
+                let js_name = bloodpact.internal.variant_name(v.name)
+                let doc = first_line(v.doc)
+                out.push(Row {
+                    pat: bind_all(mut b, def, .Some(v.name.clone()), prefix, v.fields),
+                    js: quote { $case_js($js_name, [..$entries]) },
+                    text: if doc.is_empty() { bloodpact.internal.words(v.name) } else { doc },
+                    code: js_name,
+                })
+            }
+        }
+        _ => fail refuse(at, "a failure must be a struct or enum")
+    }
+    out
+}
+
+/// The value of one field or item, taken from position `i` of `parts`.
+priv fn read_part(s: std.meta.Schema, mut b: std.meta.Builder, mut g: Gen, ty: std.meta.Ty, parts: str, i: u64, at: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let take = helper(s, "take")?
+    let name = fresh(mut g, "j")
+    let items = std.meta.local(mut b, parts)
+    let n = std.meta.u64_lit(mut b, i)
+    let value = read_expr(s, mut b, mut g, ty, name, at)?
+    let js_ty = js_type(s, mut b)?
+    std.meta.let_expr(mut b, name, js_ty, quote { $take(mut $items, $n)? }, value)
+}
+
+/// Builds a struct or variant from `parts`. A struct's defaulted fields are set only when given.
+priv fn build(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    mut g: Gen,
+    ty: std.meta.Ty,
+    def: std.meta.Def,
+    args: Vec<std.meta.Ty>,
+    variant: Option<str>,
+    fields: Vec<std.meta.Field>,
+    parts: str,
+    at: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let steps: Vec<std.meta.Step> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let later: Vec<std.meta.Step> = []
+    let made = fresh(mut g, "made")
+    let positional = std.meta.is_positional(fields.view_of())
+    let is_undefined = helper(s, "is_undefined")?
+    let take = helper(s, "take")?
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let here = "$at.${field_key(fields, i)}"
+        if variant is .None && !(f.default is .Required) {
+            let j = fresh(mut g, "j")
+            let value = read_expr(s, mut b, mut g, f.ty, j, here)?
+            let place = std.meta.field_expr(mut b, std.meta.local(mut b, made), f.name)
+            let set = std.meta.push_expr(mut b, .Assign { place, value })
+            let items = std.meta.local(mut b, parts)
+            let n = std.meta.u64_lit(mut b, i)
+            let given = std.meta.local(mut b, j)
+            let js_ty = js_type(s, mut b)?
+            let body = std.meta.if_expr(mut b, quote { $is_undefined($given) }, quote { () }, std.meta.block_stmts(mut b, [set]))
+            later.push(std.meta.Step.Do { expr: std.meta.let_expr(mut b, j, js_ty, quote { $take(mut $items, $n)? }, body) })
+            continue
+        }
+        let local = fresh(mut g, "v")
+        let value = read_part(s, mut b, mut g, f.ty, parts, i, here)?
+        steps.push(std.meta.Step.Let { name: local.clone(), ty: f.ty, value })
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: move_local(mut b, local) })
+    }
+    let value = match variant {
+        .None => std.meta.push_expr(mut b, .StructInit { ty: def, type_args: args.clone(), fields: inits })
+        .Some(name) => if positional {
+            let call_args = [std.meta.CallArg { convention: .Move, value: i.value } for i in inits]
+            std.meta.push_expr(mut b, .Call { callee: def, type_args: args.clone(), has_member: true, member: name.clone(), args: call_args })
+        } else {
+            std.meta.push_expr(mut b, .EnumInit { ty: def, type_args: args.clone(), variant: name.clone(), fields: inits })
+        }
+    }
+    if later.is_empty() { return std.meta.seq(mut b, steps, value) }
+    steps.push(std.meta.Step.Let { name: made.clone(), ty, value })
+    for l in later { steps.push(l.clone()) }
+    std.meta.seq(mut b, steps, std.meta.local(mut b, made))
+}
+
+/// An expression turning the local `from`, a `Js`, into a `ty`.
+priv fn read_expr(s: std.meta.Schema, mut b: std.meta.Builder, mut g: Gen, ty: std.meta.Ty, from: str, at: str) -> std.meta.Expr fails { std.meta.Refused } {
+    g.depth += 1
+    let j = std.meta.local(mut b, from)
+    let js_ty = js_type(s, mut b)?
+    let parts_fn = helper(s, "parts")?
+    let out = match form_of(s, mut b, g, ty, at)? {
+        .Leaf => { let f = helper(s, "leaf_of")?; quote { $f::<$ty>(move $j)? } }
+        .List { item, is_vec } => {
+            if !is_vec { fail refuse(at, "use a `Vec` here; only whole parameters can be slices, and arrays can only be returned") }
+            let x = fresh(mut g, "x")
+            let each = read_expr(s, mut b, mut g, item, x, at)?
+            let items = quote { $parts_fn(move $j)? }
+            collect(s, mut b, mut g, js_ty, .Move, items, x, item, each)?
+        }
+        .Opt { item } => {
+            let is_undefined = helper(s, "is_undefined")?
+            let some = helper(s, "some")?
+            let none = helper(s, "none")?
+            let inner = read_expr(s, mut b, mut g, item, from, at)?
+            std.meta.if_expr(mut b, quote { $is_undefined($j) }, quote { $none::<$item>() }, quote { $some::<$item>($inner) })
+        }
+        .Tuple { items } => {
+            let parts = fresh(mut g, "parts")
+            let steps: Vec<std.meta.Step> = [std.meta.Step.Let { name: parts.clone(), ty: vec_of(s, mut b, js_ty)?, value: quote { $parts_fn(move $j)? } }]
+            let values: Vec<std.meta.Expr> = []
+            for i in 0..items.len() {
+                let local = fresh(mut g, "v")
+                steps.push(std.meta.Step.Let { name: local.clone(), ty: items[i], value: read_part(s, mut b, mut g, items[i], parts, i, "$at[$i]")? })
+                values.push(move_local(mut b, local))
+            }
+            let made = std.meta.push_expr(mut b, .Tuple { items: values })
+            std.meta.seq(mut b, steps, made)
+        }
+        .Refined { def, refined } => {
+            let bad = helper(s, "bad_value")?
+            let raw = fresh(mut g, "raw")
+            let read = read_expr(s, mut b, mut g, refined.base, from, at)?
+            let failed = std.meta.push_expr(mut b, .Fail { value: quote { $bad($at, $(refined.rule)) } })
+            std.meta.refine_guard(mut b, raw, def, refined, read, failed)
+        }
+        .Struct { def, args, fields } => {
+            let parts = fresh(mut g, "parts")
+            let made = build(s, mut b, mut g, ty, def, args, .None, fields, parts, at)?
+            std.meta.let_expr(mut b, parts, vec_of(s, mut b, js_ty)?, quote { $parts_fn(move $j)? }, made)
+        }
+        .Enum { def, args, variants } => {
+            let case_name = helper(s, "case_name")?
+            let bad_case = helper(s, "bad_case")?
+            let parts = fresh(mut g, "parts")
+            let name = fresh(mut g, "name")
+            let arms: Vec<std.meta.MatchArm> = []
+            for v in variants {
+                let made = build(s, mut b, mut g, ty, def, args, .Some(v.name.clone()), v.fields, parts, at)?
+                arms.push(std.meta.arm(mut b, std.meta.str_pat(mut b, bloodpact.internal.variant_name(v.name)), made))
+            }
+            let name_v = std.meta.local(mut b, name)
+            let failed = std.meta.push_expr(mut b, .Fail { value: quote { $bad_case($name_v) } })
+            arms.push(std.meta.arm(mut b, std.meta.wild_pat(mut b), failed))
+            let picked = std.meta.push_expr(mut b, .Match { scrutinee: name_v, arms })
+            let str_ty = std.meta.push_ty(mut b, .Str)
+            std.meta.seq(mut b, [
+                std.meta.Step.Let { name, ty: str_ty, value: quote { $case_name($j)? } },
+                std.meta.Step.Let { name: parts, ty: vec_of(s, mut b, js_ty)?, value: quote { $parts_fn(move $j)? } },
+            ], picked)
+        }
+    }
+    g.depth -= 1
+    out
+}
+
+priv fn sig_param(name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention: .Read, attrs: [], refined: .None }
+}
+
+priv fn export_plan(s: std.meta.Schema, is_async: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Fn { sig, doc } = info.shape else { fail refuse("", "only functions can be exported to JavaScript") }
+    let target = s.target
+    let error = std.meta.declared_use(s, "bloodpact.Error")?
+    let node_def = std.meta.declared_use(s, "bloodpact.Node")?
+    let g = Gen { next: 0, depth: 0, is_async }
+    let b = std.meta.builder(s)
+    let u64_ty = std.meta.u64_ty(mut b)
+    let js_ty = js_type(s, mut b)?
+    let items_ty = vec_of(s, mut b, js_ty)?
+    let env = std.meta.param(mut b, 0)
+    let info_p = std.meta.param(mut b, 1)
+    let id = std.meta.param(mut b, 2)
+
+    let short = sig.name.clone()
+    let dot = std.text.rfind(short, ".") catch { NotFound { .. } => std.u64.MAX }
+    if dot != std.u64.MAX { short = short[dot + 1..short.len()].clone() }
+    let name = bloodpact.internal.camel(short)
+    check_name(name, "")?
+
+    let needs: Vec<std.meta.Ty> = [std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "bloodpact.sys.Napi")?, args: [] })]
+    for d in sig.needs {
+        if is_async && d.id == node_def.id { fail refuse("", "an async function runs off the JavaScript thread, so it cannot need `bloodpact.Node`") }
+        needs.push(std.meta.push_ty(mut b, .Named { def: d, args: [] }))
+    }
+
+    let slot = helper(s, "slot")?
+    let slots: Vec<std.meta.Expr> = []
+    let steps: Vec<std.meta.Step> = []
+    let call_args: Vec<std.meta.CallArg> = []
+    let keys: Vec<str> = []
+    for k in 0..sig.params.len() {
+        let p = sig.params[k]
+        if std.meta.is_inout(p.convention) { fail refuse(p.name, "`mut` parameters cannot come from JavaScript") }
+        let key = bloodpact.internal.camel(p.name)
+        check_name(key, p.name)?
+        check_unique(mut keys, key, p.name)?
+        // A slice parameter borrows from a `Vec` made for the call.
+        let ty = match b.types[p.ty.id].clone() { .Slice { elem } => vec_of(s, mut b, elem)?, _ => p.ty }
+        let shape = shape_expr(s, mut b, mut g, ty, key)?
+        slots.push(quote { $slot($key, $shape, false, "") })
+        let local = std.meta.numbered("bp_p_", k)
+        steps.push(std.meta.Step.Let { name: local.clone(), ty, value: read_part(s, mut b, mut g, ty, "bp_items", k, key)? })
+        call_args.push(std.meta.CallArg { convention: p.convention, value: std.meta.local(mut b, local) })
+    }
+
+    let failure = helper(s, "failure")?
+    let thrown = helper(s, "thrown")?
+    let failures: Vec<std.meta.Expr> = []
+    let catches: Vec<std.meta.MatchArm> = []
+    let passes = false
+    for d in sig.fails {
+        if d.id == error.id { passes = true; continue }
+        let path = std.meta.def_info(s, d).path
+        let at = "failure `$path`"
+        let ty = std.meta.push_ty(mut b, .Named { def: d, args: [] })
+        let shape = shape_expr(s, mut b, mut g, ty, at)?
+        failures.push(quote { $failure($path, $shape) })
+        for r in written_rows(s, mut b, mut g, ty, at)? {
+            let value = quote { $thrown($path, $(r.code), $(r.text), $(r.js)) }
+            catches.push(std.meta.arm(mut b, r.pat, std.meta.push_expr(mut b, .Fail { value })))
+        }
+    }
+
+    let result_shape = shape_expr(s, mut b, mut g, sig.return_type, "the result")?
+    let op = helper(s, "op")?
+    let described = quote { $op($name, $doc, [..$slots], $result_shape, [..$failures], $is_async) }
+
+    let called = quote { $target(..$call_args) }
+    if !sig.fails.is_empty() { called = quote { $called? } }
+    if !catches.is_empty() { called = std.meta.push_expr(mut b, .Try { body: called, arms: catches, pass_on: passes }) }
+    steps.push(std.meta.Step.Let { name: "bp_out", ty: sig.return_type, value: called })
+    let js = write_expr(s, mut b, mut g, sig.return_type, "bp_out", "the result")?
+
+    let throw_fn = helper(s, "throw")?
+    let body = if is_async {
+        let spawn = helper(s, "spawn")?
+        let job_args = helper(s, "job_args")?
+        let job_done = helper(s, "job_done")?
+        let job_failed = helper(s, "job_failed")?
+        let work = std.meta.let_expr(mut b, "bp_items", items_ty, quote { $job_args($info_p)? }, std.meta.seq(mut b, steps, quote { $job_done($info_p, $js) }))
+        let ran = quote { try { $work } catch { bp_err => $job_failed($info_p, bp_err) } }
+        let queued = quote { try { $spawn($env, $info_p, $id, $name, [..$slots])? } catch { bp_err => $throw_fn($env, bp_err) } }
+        // See c/trampoline.c: env 0 runs a queued job.
+        quote { if $env == 0 { $ran } else { $queued } }
+    } else {
+        let args = helper(s, "args")?
+        let reply = helper(s, "reply")?
+        let work = std.meta.let_expr(mut b, "bp_items", items_ty, quote { $args($env, $info_p, [..$slots])? }, std.meta.seq(mut b, steps, quote { $reply($env, $js)? }))
+        quote { try { $work } catch { bp_err => $throw_fn($env, bp_err) } }
+    }
+    let op_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "bloodpact.Op")?, args: [] })
+    std.meta.items(b, [
+        std.meta.Item.Fn {
+            name: "${info.name}.node", params: [sig_param("env", u64_ty), sig_param("info", u64_ty), sig_param("id", u64_ty)],
+            return_type: u64_ty, needs, overflow: .Default, body,
+        },
+        std.meta.Item.Fn { name: "${info.name}.node_op", params: [], return_type: op_ty, needs: [], overflow: .Default, body: described },
+    ])
+}
+
+priv fn plan_or_refuse(s: std.meta.Schema, is_async: bool) -> std.meta.DerivePlan {
+    try { export_plan(s, is_async)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason }
+    }
+}
+
+/// Deriver for `@derive(bloodpact.Export)`.
+@budget(max_steps: 8000000)
+pub fn derive_export(s: std.meta.Schema) -> std.meta.DerivePlan { plan_or_refuse(s, false) }
+
+/// Deriver for `@derive(bloodpact.Async)`.
+@budget(max_steps: 8000000)
+pub fn derive_async(s: std.meta.Schema) -> std.meta.DerivePlan { plan_or_refuse(s, true) }

@@ -1,21 +1,17 @@
 namespace bloodpact
 
-/// Marks an operation of an `Api` service to run on libuv's thread pool and return a `Promise`:
-/// `@bloodpact.async fn resize(...)`. Its layer runs off the JS thread, so it cannot call `Node`.
-pub trait async {}
-
 /// One queued async call. Arguments and results cross threads as `Js`, never as JS handles.
 pub struct Job {
     priv op: u64
     priv deferred: u64
     priv input: Option<Vec<Js>>
-    /// Stays `.None` when the operation crashes.
+    /// Stays `.None` when the function crashes.
     priv output: Option<Result<Js, Error>>
 }
 
 // --- On the JS thread ---
 
-/// Queues operation `op` and returns its promise. Bad arguments reject it.
+/// Queues export `op` and returns its promise. Bad arguments reject it.
 pub fn bloodpact.internal.spawn(env: u64, info: u64, op: u64, name: str, params: Vec<Slot>) -> u64 needs { bloodpact.sys.Napi } fails { Error } {
     let deferred: u64 = 0
     let promise: u64 = 0
@@ -42,10 +38,8 @@ priv fn enqueue(env: u64, info: u64, op: u64, deferred: u64, name: str, params: 
 }
 
 /// Resolves or rejects the promise of the call that just finished.
-pub fn bloodpact.internal.settle(env: u64) -> u64 needs { bloodpact.sys.Napi } { settle_job(env) }
-
-priv fn settle_job(env: u64) -> u64 needs { bloodpact.sys.Napi } {
-    let .Some(job) = std.hot.try_box_into_inner<Job>(bloodpact.sys.Napi.task_job()) else { return 0 }
+priv fn settle_job(env: u64) needs { bloodpact.sys.Napi } {
+    let .Some(job) = std.hot.try_box_into_inner<Job>(bloodpact.sys.Napi.task_job()) else { return }
     let Job { deferred, output, .. } = move job
     try {
         match move output {
@@ -62,13 +56,12 @@ priv fn settle_job(env: u64) -> u64 needs { bloodpact.sys.Napi } {
                 let text = std.text.from_utf8(buf.slice(0, len)) catch { std.Malformed { .. } => "Blood code crashed" }
                 let err = error_value(env, Error.message(if text.is_empty() { "Async call was cancelled" } else { text }))?
                 if !text.is_empty() {
-                    provide { Live(env, 0) } { Node.set(err, "code", Node.string("ERR_BLOOD_TRAP")?)? }
+                    provide { Live(env) } { Node.set(err, "code", Node.string("ERR_BLOOD_TRAP")?)? }
                 }
                 check_status(bloodpact.sys.Napi.reject_deferred(env, deferred, err.raw), "napi_reject_deferred")?
             }
         }
     } catch { e => throw_js_error(env, e) }
-    0
 }
 
 /// Rejects with the pending JS exception when there is one, else with `err`.
@@ -87,8 +80,6 @@ priv fn reject(env: u64, deferred: u64, err: Error) needs { bloodpact.sys.Napi }
 // --- On a worker thread ---
 
 priv fn lost_job() -> Error { Error.message("Async call was lost") }
-
-pub fn bloodpact.internal.job_op(job: u64) -> u64 fails { Error } { read_op(job)? }
 
 priv fn read_op(job: u64) -> u64 fails { Error } {
     let .Some(op) = std.hot.try_with_box_mut<Job, u64>(job) { mut j => j.op } else { fail lost_job() }
@@ -113,15 +104,12 @@ priv fn finish_job(job: u64, move out: Result<Js, Error>) {
     let _ = std.hot.try_box_put<Job>(job, move j)
 }
 
-pub fn bloodpact.internal.job_done<T: Data>(job: u64, move v: T) -> u64 {
-    finish_job(job, .Ok(T.to_js(move v)))
+pub fn bloodpact.internal.job_done(job: u64, move v: Js) -> u64 {
+    finish_job(job, .Ok(v))
     0
 }
 
 pub fn bloodpact.internal.job_failed(job: u64, err: Error) -> u64 {
-    finish_job(job, .Err(match err {
-        .NapiStatus { .. } => Error.message("`bloodpact.Node` is not available in an async operation")
-        _ => err.clone()
-    }))
+    finish_job(job, .Err(err.clone()))
     0
 }
