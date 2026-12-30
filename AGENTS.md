@@ -47,7 +47,7 @@ For Blood language/stdlib reference, run `blood guide`, `blood guide std`, `bloo
 
 ## Git, PR, and release workflow
 
-1. **Branch + PR flow:** Always work on a feature branch, push, open a PR, wait for CI to pass on `macos-15`, `ubuntu-24.04` and `ubuntu-24.04-arm` with Node 22, 24 and 26, then merge. Do not push directly to `main`.
+1. **Branch + PR flow:** Always work on a feature branch, push, open a PR, wait for CI to pass on `macos-15`, `ubuntu-24.04` and `ubuntu-24.04-arm` with Node 22, 24 and 26, and with the oldest supported Blood. Raise `MIN_BLOOD` and the version in `ci.yml` together, then merge. Do not push directly to `main`.
 2. **Separate version bumps:** Keep feature and fix commits separate from version-bump commits. Releases are cut with `npm version <patch|minor|major>` (signed tags) and published automatically to npm via OIDC Trusted Publishing on `v*` tags.
 3. **Docs style:** Keep `README.md`, `AGENTS.md`, and `skills/bloodpact/SKILL.md` plain, direct, and self-contained (no em-dashes, no unnecessary comparisons to other languages' binding frameworks). Keep `skills/bloodpact/` in sync when changing CLI flags or `bloodpact.Node` ops. Tests build the Blood examples in the docs and check that commands, options and ops are listed.
 

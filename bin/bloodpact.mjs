@@ -13,6 +13,7 @@ const CLI_VERSION = JSON.parse(readFileSync(join(CLI_ROOT, "package.json"), "utf
 
 const MIN_BLOOD = [0, 0, 26];
 let bloodBin;
+let bloodVersion; // Undefined for a build that does not print a version.
 
 function findBloodBin() {
   if (bloodBin) return bloodBin;
@@ -29,6 +30,7 @@ function findBloodBin() {
   if (diff < 0) {
     throw new Error(`bloodpact needs Blood ${MIN_BLOOD.join(".")} or newer, but '${bin}' is ${version.join(".")}`);
   }
+  bloodVersion = version?.join(".");
   return (bloodBin = bin);
 }
 
@@ -654,13 +656,14 @@ async function cmdInitCi(argv) {
   }
   binaryName = binaryName || "addon";
 
+  findBloodBin(); // Sets `bloodVersion`.
   const wfDir = join(cwd, ".github", "workflows");
   mkdirSync(wfDir, { recursive: true });
-  writeFileSync(join(wfDir, "ci.yml"), core.generateCiYml());
+  writeFileSync(join(wfDir, "ci.yml"), core.generateCiYml(bloodVersion));
   console.log("ok: wrote .github/workflows/ci.yml");
 
   if (!flags.ciOnly) {
-    writeFileSync(join(wfDir, "release.yml"), core.generateReleaseYml(binaryName));
+    writeFileSync(join(wfDir, "release.yml"), core.generateReleaseYml(binaryName, bloodVersion));
     console.log("ok: wrote .github/workflows/release.yml");
   }
 }

@@ -3,12 +3,19 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { CLI, ROOT, runIn } from "../fixtures/addon.mjs";
 
 const core = createRequire(import.meta.url)("../.bloodpact/core.node");
+
+/** Runs the Blood that the CLI would find. */
+function runBlood(...args) {
+  const homeBin = join(homedir(), ".blood", "bin", "blood");
+  const bin = process.env.BLOOD_BIN ?? (existsSync(homeBin) ? homeBin : "blood");
+  return spawnSync(bin, args, { encoding: "utf8" }).stdout;
+}
 
 describe("bloodpact CLI end-to-end", () => {
   it("lets exports share names with the loader's own code", () => {
@@ -35,7 +42,9 @@ describe("bloodpact CLI end-to-end", () => {
         cwd: tmp, encoding: "utf8", env: { ...process.env, BLOOD_BIN: fake },
       });
       assert.equal(res.status, 1);
-      assert.match(res.stderr, /needs Blood 0\.0\.26 or newer, but '.*' is 0\.0\.23/);
+      const [, oldest] = /needs Blood (\S+) or newer, but '.*' is 0\.0\.23/.exec(res.stderr);
+      const ci = readFileSync(join(ROOT, ".github", "workflows", "ci.yml"), "utf8");
+      assert.ok(ci.includes(`blood: "${oldest}"`), `CI does not test Blood ${oldest}`);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -135,8 +144,11 @@ describe("bloodpact CLI end-to-end", () => {
 
       const r5 = spawnSync(process.execPath, [cli, "init-ci"], { cwd: demoDir, encoding: "utf8" });
       assert.equal(r5.status, 0, r5.stderr);
-      assert.ok(existsSync(join(demoDir, ".github", "workflows", "ci.yml")));
-      assert.ok(existsSync(join(demoDir, ".github", "workflows", "release.yml")));
+      const installed = /^blood (\d+\.\d+\.\d+)/.exec(runBlood("--version"))[1];
+      for (const name of ["ci.yml", "release.yml"]) {
+        const workflow = readFileSync(join(demoDir, ".github", "workflows", name), "utf8");
+        assert.ok(workflow.includes(`\nenv:\n  BLOOD_VERSION: "${installed}"`), workflow);
+      }
 
       const pkgBeforeBootstrap = readFileSync(join(demoDir, "package.json"), "utf8");
       const r6 = spawnSync(process.execPath, [cli, "bootstrap-npm", "--dry-run"], {

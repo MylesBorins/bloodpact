@@ -107,15 +107,25 @@ pub fn generate_platform_pkg_json(spec: PlatformPkgSpec) -> str fails { bloodpac
     out
 }
 
+/// Pins the Blood version for every job, since `package.lock` ties Blood's own packages to it.
+priv fn push_blood_version(mut out: str, blood_version: Option<str>) {
+    if blood_version is .Some(version) {
+        out.push("env:\n")
+        out.push("  BLOOD_VERSION: \"$version\" # Read by Blood's installer. Must match package.lock.\n\n")
+    }
+}
+
 /// Generates a 3-platform `.github/workflows/ci.yml` for a bloodpact addon repository.
+/// Without `blood_version`, it installs the latest Blood.
 @derive(bloodpact.Export)
-pub fn generate_ci_yml() -> str {
+pub fn generate_ci_yml(blood_version: Option<str>) -> str {
     let out = "name: CI\n\n"
     out.push("on:\n")
     out.push("  push:\n")
     out.push("    branches: [main]\n")
     out.push("  pull_request:\n")
     out.push("  workflow_call:\n\n")
+    push_blood_version(mut out, blood_version)
     out.push("jobs:\n")
     out.push("  test:\n")
     out.push("    strategy:\n")
@@ -159,7 +169,7 @@ pub fn generate_ci_yml() -> str {
 /// Generates a tag-triggered `.github/workflows/release.yml` using npm OIDC Trusted Publishing
 /// and per-platform `optionalDependencies` packages.
 @derive(bloodpact.Export)
-pub fn generate_release_yml(binary_name: str) -> str {
+pub fn generate_release_yml(binary_name: str, blood_version: Option<str>) -> str {
     let out = "name: Release\n\n"
     out.push("on:\n")
     out.push("  push:\n")
@@ -168,6 +178,7 @@ pub fn generate_release_yml(binary_name: str) -> str {
     out.push("permissions:\n")
     out.push("  contents: write\n")
     out.push("  id-token: write\n\n")
+    push_blood_version(mut out, blood_version)
     out.push("jobs:\n")
     out.push("  build:\n")
     out.push("    strategy:\n")
@@ -278,10 +289,13 @@ test "generates platform package.json for darwin and linux" {
 }
 
 test "generates CI and Release workflows" {
-    let ci = generate_ci_yml()
+    let ci = generate_ci_yml(.None)
+    assert !ci.contains("BLOOD_VERSION")
+    assert generate_ci_yml(.Some("1.2.3")).contains("\nenv:\n  BLOOD_VERSION: \"1.2.3\"")
     assert ci.contains("macos-15")
     assert ci.contains("ubuntu-24.04-arm")
-    let rel = generate_release_yml("fullbleed")
+    let rel = generate_release_yml("fullbleed", .Some("1.2.3"))
+    assert rel.contains("\nenv:\n  BLOOD_VERSION: \"1.2.3\"")
     assert rel.contains("npx bloodpact prepublish --artifacts artifacts")
     assert rel.contains("fullbleed.$${{ matrix.target }}.node")
     assert rel.contains("npm publish --provenance --access public")
