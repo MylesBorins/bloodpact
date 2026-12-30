@@ -79,6 +79,7 @@ npx bloodpact test
 ```
 
 - Pure Blood unit tests run via `blood test --engine vm` (handled automatically by `bloodpact test`), because `_napi_*` symbols only exist inside the `node` process.
+- `npx bloodpact clean` removes `.bloodpact/` build artifacts.
 - `--target-name --esm` outputs `<binaryName>.<triple>.node`, a platform-aware `index.mjs` loader, and `index.d.ts`.
 
 ### 4. Ship prebuilt binaries via `optionalDependencies` + OIDC
@@ -110,4 +111,4 @@ npx bloodpact test
 - **Do not commit `optionalDependencies` stamped by `bloodpact prepublish`.** `prepublish` runs in the CI `publish` job right before `npm publish`; committing unpublished platform package versions breaks `npm ci`.
 - **Use a distinct Blood package name if wrapping a first-party Blood library.** For example, when wrapping `image`, name the Blood package `image_blood` in `package.blood` (with `bloodpact.binaryName: "image_blood"`) to avoid colliding with the `image` namespace.
 - **Avoid `@c_fn` with `provide` inside fetched packages.** Keep `@c_fn` entry points in the root consumer package.
-- **`std.hot` payloads must be `Storable`.** Stored closures cannot be placed in `std.hot`; use integer `op_id` static dispatch for callbacks and async jobs.
+- **`std.hot` payloads must be `Storable`.** Stored closures cannot be placed in `std.hot`; use integer IDs to choose what to run. `@bloodpact.async` functions need none of this.

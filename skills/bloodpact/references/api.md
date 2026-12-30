@@ -21,6 +21,7 @@
 | `Option<T>` | `T \| undefined` | `null` is accepted; absent fields are omitted |
 | Struct deriving `bloodpact.Data` | `interface` | |
 | Enum deriving `bloodpact.Data` | Union tagged with `$` | Variants without fields are strings; positional fields are `_0`, `_1` |
+| `()` | `void` | |
 | `bloodpact.Value` | `unknown` | Passed through unread |
 
 `@bloodpact.async` before an operation runs it on libuv's thread pool and returns a `Promise`. Any `Data` type works except those containing `bloodpact.Value`. The layer is created again on the worker thread for each call, and `bloodpact.Node` calls in it fail.
@@ -39,6 +40,7 @@ provide { bloodpact.sys.Napi, bloodpact.Live(env, info), Addon.Live } { Addon.No
   - `Error.message(text: str)` -> throws JS `Error`
   - `Error.type_error(text: str)` -> throws JS `TypeError`
   - `Error.napi_status(status: i32, context: str)` -> throws JS `Error`
+  - `Error.Thrown { path: str, value: Js }` -> throws a `BloodError`. Derived code creates it from declared failures; an exhaustive `match` on `Error` must handle it.
 - `Module { pub env: u64, pub exports: u64 }`: passed to `bloodpact.init`; call `m.export_fn("jsName", id)?`.
 - `Deferred { pub raw: u64 }` and `PromisePair { pub deferred: Deferred, pub promise: Value }`.
 
@@ -104,33 +106,38 @@ Every op fails with `{ bloodpact.Error }`.
 
 ## Patterns
 
-These examples use functions registered by hand with `m.export_fn`. The same bodies work in an `Api` layer that takes and returns `bloodpact.Value`.
-
 ### Owned Native State (`std.hot` + `External`)
+
+Pass the handle to JavaScript as a `bloodpact.Value`. The layer needs `bloodpact.Node`, so `dispatch` also provides `bloodpact.Live(env, info)`.
 
 ```blood
 @derive(Copy)
-priv struct Counter { count: i64 }
+priv struct Counter { count: i32 }
 
-priv fn counter_new() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let handle = std.hot.box_new(Counter { count: bloodpact.Node.arg_i64(0)? })
-    bloodpact.Node.external(handle)?
+@derive(bloodpact.Api)
+pub service Counters {
+    fn create(start: i32) -> bloodpact.Value fails { bloodpact.Error }
+    fn add(counter: bloodpact.Value, delta: i32) -> i32 fails { bloodpact.Error }
+    fn drop(counter: bloodpact.Value) -> bool fails { bloodpact.Error }
 }
 
-priv fn counter_add() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let handle = bloodpact.Node.arg_external(0)?
-    let delta = bloodpact.Node.arg_i64(1)?
-    let .Some(next) = std.hot.try_with_box_mut<Counter, i64>(handle) { mut c =>
-        c.count += delta
-        c.count
-    } else {
-        fail bloodpact.Error.message("Counter handle has been dropped")
+pub layer Counters.Live: Counters needs { bloodpact.Node } {
+    fn create(start: i32) -> bloodpact.Value fails { bloodpact.Error } {
+        bloodpact.Node.external(std.hot.box_new(Counter { count: start }))?
     }
-    bloodpact.Node.int64(next)?
-}
 
-priv fn counter_drop() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    bloodpact.Node.boolean(std.hot.try_box_drop<Counter>(bloodpact.Node.arg_external(0)?))?
+    fn add(counter: bloodpact.Value, delta: i32) -> i32 fails { bloodpact.Error } {
+        let handle = bloodpact.Node.as_external(counter)?
+        let next = std.hot.try_with_box_mut<Counter, i32>(handle) { mut c =>
+            c.count += delta
+            c.count
+        }
+        next ?? fail bloodpact.Error.message("Counter handle has been dropped")
+    }
+
+    fn drop(counter: bloodpact.Value) -> bool fails { bloodpact.Error } {
+        std.hot.try_box_drop<Counter>(bloodpact.Node.as_external(counter)?)
+    }
 }
 ```
 

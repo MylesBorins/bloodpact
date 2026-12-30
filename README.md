@@ -96,7 +96,10 @@ console.log(addon.greet("Node"));
 | `Option<T>` | `T \| undefined` | `null` is accepted; absent fields are omitted |
 | Struct deriving `bloodpact.Data` | `interface` | |
 | Enum deriving `bloodpact.Data` | Union tagged with `$` | Variants without fields are strings; positional fields are `_0`, `_1` |
+| `()` | `void` | |
 | `bloodpact.Value` | `unknown` | Passed through unread |
+
+Maps, tuples, recursive types and nested `Option`s cannot cross to JavaScript. The build stops and names the argument or field to change.
 
 Bad arguments throw a `TypeError` that names the argument, such as `width: expected number, got string`.
 
@@ -196,6 +199,10 @@ npx skills sync
 - `pkg/core`: Blood addon used by the CLI to parse `package.blood` manifests, scan `export_fn` calls, and generate loaders, `.d.ts` files, and CI workflows.
 - `bin/bloodpact.mjs`: Zero-dependency Node CLI that bootstraps `.bloodpact/core.node` on first run and drives builds and tests.
 - `skills/bloodpact`: Agent skill (`SKILL.md` + `references/api.md`).
+
+## Acknowledgements
+
+Typed exports build on ideas from [Jaap Frolich](https://x.com/JaapFrolich)'s [JavaScript backend for Blood](https://blood.submodule.nl/) ([announcement](https://x.com/JaapFrolich/status/2137952709751779654)): TypeScript declarations generated from Blood signatures, enums tagged with `$`, and failures thrown as a `BloodError` with a `type` and `value`. The implementation here is separate and shares no code with it.
 
 ## License
 

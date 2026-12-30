@@ -1,6 +1,6 @@
 # Spec: typed exports with `@derive(bloodpact.Api)`
 
-Status: draft, 2026-12-29
+Status: implemented, 2026-12-30
 
 ## Summary
 
@@ -8,7 +8,12 @@ Declare an addon as a Blood `service`. `@derive(bloodpact.Api)` generates argume
 
 ## Problem
 
-Each export takes three hand-written steps today: read arguments by index, add a `match` arm, and register a name with the same numeric ID. Nothing checks that the ID and name agree. `index.d.ts` types every export as `(...args: unknown[]) => unknown`, because the CLI finds exports by scanning source text for `export_fn("`.
+With manual registration, each export takes three hand-written steps: read arguments by index, add a `match` arm, and register a name with the same numeric ID. Nothing checks that the ID and name agree. `index.d.ts` types those exports as `(...args: unknown[]) => unknown`, because the CLI finds exports by scanning source text for `export_fn("`.
+
+## Prior art
+
+* Jaap Frolich's [JavaScript backend for Blood](https://blood.submodule.nl/) ([announcement](https://x.com/JaapFrolich/status/2137952709751779654)) generates TypeScript declarations from Blood signatures, tags enums with `$`, and throws failures as a `BloodError` with a `type` and `value`. This design adopts all three.
+* Blood's `http` package uses `@derive(http.Api)` to generate a router and client from a service. `bloodpact.Api` follows the same approach.
 
 ## Author experience
 

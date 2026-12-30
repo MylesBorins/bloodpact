@@ -9,11 +9,13 @@ Orientation, invariants, and workflow rules for contributors and AI agents worki
 ### Workspace layout
 
 - `workspace.blood`: Root Blood workspace with two members:
-  - `pkg/bloodpact`: Reusable Blood library (`sys.blood` raw N-API C ABI bindings, `types.blood` `Value`/`Kind`/`Error`, `node.blood` `pub service Node` + `layer Live`, `data.blood` `@derive(bloodpact.Data)` and `Js`/`Shape`, `api.blood` `@derive(bloodpact.Api)`, argument checks and `.d.ts` output, `async.blood` `@bloodpact.async` jobs, `lib.blood` module/dispatch/async helpers, `c/trampoline.c` pointer and memcpy helpers).
+  - `pkg/bloodpact`: Reusable Blood library (`sys.blood` raw N-API C ABI bindings, `types.blood` `Value`/`Kind`/`Error`, `node.blood` `pub service Node` + `layer Live`, `data.blood` `@derive(bloodpact.Data)` and `Js`/`Shape`, `api.blood` `@derive(bloodpact.Api)`, argument checks and `.d.ts` output, `async.blood` `@bloodpact.async` jobs, `lib.blood` module/dispatch/async helpers, `c/trampoline.c` crash guard, async work queue, and pointer and memcpy helpers).
   - `pkg/core`: Self-hosted Blood addon powering the CLI (`manifest.blood` manifest parser, export scanner, ESM/`.d.ts` generator; `distribute.blood` platform-aware loader, per-target `package.json`, and CI/Release workflow generators; `lib.blood` N-API exports and integration test handlers).
 - `bin/bloodpact.mjs`: Thin zero-dependency Node ESM bootstrapper (`new`, `build`, `init-ci`, `bootstrap-npm`, `prepublish`, `check`, `test`, `clean`). Knows only the single build primitive (`blood build --emit staticlib` + platform `cc -shared` linking), bootstraps `.bloodpact/core.node` on first run, and delegates CLI logic to `pkg/core`.
 - `skills/bloodpact`: Bundled Agent Skill (`SKILL.md` + `references/api.md`) shipped in the npm package and installable via `npx skills add MylesBorins/bloodpact`.
 - `test/bloodpact.test.mjs`: Node integration tests and end-to-end CLI tests (`new`, `build --target-name --esm`, `prepublish`, `bootstrap-npm --dry-run`, `init-ci`).
+- `fixtures`: `types.mts`, TypeScript that the generated declarations must accept or reject, and `manual.blood`, an addon that registers exports by hand.
+- `docs/specs`: Design documents.
 
 ## Invariants
 
@@ -47,7 +49,7 @@ For Blood language/stdlib reference, run `blood guide`, `blood guide std`, `bloo
 
 1. **Branch + PR flow:** Always work on a feature branch, push, open a PR, wait for 3-platform CI (`macos-15`, `ubuntu-24.04`, `ubuntu-24.04-arm`) to pass, then merge. Do not push directly to `main`.
 2. **Separate version bumps:** Keep feature and fix commits separate from version-bump commits. Releases are cut with `npm version <patch|minor|major>` (signed tags) and published automatically to npm via OIDC Trusted Publishing on `v*` tags.
-3. **Docs style:** Keep `README.md`, `AGENTS.md`, and `skills/bloodpact/SKILL.md` plain, direct, and self-contained (no em-dashes, no unnecessary comparisons to other languages' binding frameworks). Keep `skills/bloodpact/` in sync when changing CLI flags or `bloodpact.Node` ops.
+3. **Docs style:** Keep `README.md`, `AGENTS.md`, and `skills/bloodpact/SKILL.md` plain, direct, and self-contained (no em-dashes, no unnecessary comparisons to other languages' binding frameworks). Keep `skills/bloodpact/` in sync when changing CLI flags or `bloodpact.Node` ops. Tests build the Blood examples in the docs and check that commands, options and ops are listed.
 
 ## License
 
