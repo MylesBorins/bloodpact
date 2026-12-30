@@ -39,5 +39,8 @@
     "test": "node ./bin/bloodpact.mjs test",
     "clean": "node ./bin/bloodpact.mjs clean"
   },
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
 }

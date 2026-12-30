@@ -197,40 +197,26 @@ priv fn format_greeting(name: str) -> str {
     "Hello from Blood, $name!"
 }
 
-priv fn greet() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let name = bloodpact.Node.arg_str(0)?
-    bloodpact.Node.string(format_greeting(name))?
+@derive(bloodpact.Api)
+pub service Addon {
+    /// Greets someone by name.
+    fn greet(name: str) -> str
+    fn add(a: i32, b: i32) -> i32
 }
 
-priv fn add() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let a = bloodpact.Node.arg_i64(0)?
-    let b = bloodpact.Node.arg_i64(1)?
-    bloodpact.Node.int64(a + b)?
+pub layer Addon.Live: Addon {
+    fn greet(name: str) -> str { format_greeting(name) }
+    fn add(a: i32, b: i32) -> i32 { a + b }
 }
 
 @c_fn("bloodpact_dispatch")
 pub fn dispatch(env: u64, info: u64) -> u64 {
-    provide { bloodpact.sys.Napi, bloodpact.Live(env, info) } {
-        bloodpact.finish(env, try {
-            match bloodpact.dispatch_id(env, info)? {
-                0 => greet()?
-                1 => add()?
-                id => fail bloodpact.Error.message("Unknown export id: $id")
-            }
-        })
-    }
+    provide { bloodpact.sys.Napi, Addon.Live } { Addon.Node.dispatch(env, info) }
 }
 
 @export("napi_register_module_v1")
 pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
-    provide { bloodpact.sys.Napi } {
-        bloodpact.init(env, exports) { m =>
-            try {
-                m.export_fn("greet", 0)?
-                m.export_fn("add", 1)?
-            }
-        }
-    }
+    provide { bloodpact.sys.Napi } { Addon.Node.register(env, exports) }
 }
 
 test "formats greeting" {

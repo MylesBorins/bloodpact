@@ -30,43 +30,42 @@ Add any Blood dependencies (for example `Dep { name: "image", source: .Blood }`)
 blood pkg lock
 ```
 
-### 2. Write Blood handlers
+### 2. Declare the exports
 
-Handlers declare `needs { bloodpact.Node } fails { bloodpact.Error }`. Never thread a context argument or expose `bloodpact.sys.Napi` or `std.Unsafe` in handler signatures.
+Declare the addon as a service with `@derive(bloodpact.Api)`. Add an export by adding a function to the service and its layer. The two entry points never change.
 
 ```blood
 namespace my_addon
 
-priv fn greet() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let name = bloodpact.Node.arg_str(0)?
-    bloodpact.Node.string("Hello from Blood, $name!")?
+@derive(bloodpact.Api)
+pub service Addon {
+    /// Greets someone by name.
+    fn greet(name: str) -> str
+    fn add(a: i32, b: i32) -> i32
+}
+
+pub layer Addon.Live: Addon {
+    fn greet(name: str) -> str { "Hello from Blood, $name!" }
+    fn add(a: i32, b: i32) -> i32 { a + b }
 }
 
 @c_fn("bloodpact_dispatch")
 pub fn dispatch(env: u64, info: u64) -> u64 {
-    provide { bloodpact.sys.Napi, bloodpact.Live(env, info) } {
-        bloodpact.finish(env, try {
-            match bloodpact.dispatch_id(env, info)? {
-                0 => greet()?
-                id => fail bloodpact.Error.message("Unknown export id: $id")
-            }
-        })
-    }
+    provide { bloodpact.sys.Napi, Addon.Live } { Addon.Node.dispatch(env, info) }
 }
 
 @export("napi_register_module_v1")
 pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
-    provide { bloodpact.sys.Napi } {
-        bloodpact.init(env, exports) { m =>
-            try {
-                m.export_fn("greet", 0)?
-            }
-        }
-    }
+    provide { bloodpact.sys.Napi } { Addon.Node.register(env, exports) }
 }
 ```
 
-For the full `bloodpact.Node` op list, owned native structs (`std.hot` + `External`), and libuv worker-thread `Promise`s, read [references/api.md](references/api.md).
+- Structs and enums that cross to JavaScript need `@derive(bloodpact.Data)`.
+- Declare expected failures as `fails { MyFailure }`, where `MyFailure` derives `bloodpact.Data`. JavaScript gets a `BloodError` with `type` and `value`.
+- Prefer `u32`, `i32` or `f64` for everyday numbers. `i64` and `u64` are `bigint` in JavaScript.
+- Maps, tuples and recursive types cannot cross. The build names the argument that needs changing.
+
+For the type table, the `bloodpact.Node` op list, owned native structs (`std.hot` + `External`), and libuv worker-thread `Promise`s, read [references/api.md](references/api.md).
 
 ### 3. Build and test
 

@@ -47,6 +47,9 @@ jobs:
           blood check
           blood lint
 
+      - name: Install dev dependencies
+        run: npm ci
+
       - name: Run tests
         run: npm test
 

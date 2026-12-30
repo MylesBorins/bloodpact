@@ -1,5 +1,34 @@
 # bloodpact API Reference
 
+## Typed exports
+
+`@derive(bloodpact.Api)` on service `T` generates:
+
+- `T.Node.dispatch(env, info) -> u64`, which needs `bloodpact.sys.Napi` and `T`.
+- `T.Node.register(env, exports) -> u64`, which needs `bloodpact.sys.Napi`.
+- `T.Node.ops() -> Vec<bloodpact.Op>`, a description of every export. `bloodpact.dts(ops)` renders it as TypeScript.
+
+`@derive(bloodpact.Data)` on a struct or enum lets it cross to JavaScript.
+
+| Blood | TypeScript | Notes |
+|---|---|---|
+| `bool`, `str` | `boolean`, `string` | |
+| `f32`, `f64` | `number` | |
+| Integers up to 32 bits | `number` | Fractions and out-of-range values throw `TypeError` |
+| `i64`, `u64` | `bigint` | Out-of-range values throw `TypeError` |
+| `Vec<u8>` | `Uint8Array` | Copied; results are Node `Buffer`s |
+| `Vec<T>` | `T[]` | |
+| `Option<T>` | `T \| undefined` | `null` is accepted; absent fields are omitted |
+| Struct deriving `bloodpact.Data` | `interface` | |
+| Enum deriving `bloodpact.Data` | Union tagged with `$` | Variants without fields are strings; positional fields are `_0`, `_1` |
+| `bloodpact.Value` | `unknown` | Passed through unread |
+
+A layer that calls `bloodpact.Node` declares `needs { bloodpact.Node }`, and `dispatch` provides `bloodpact.Live(env, info)` before it:
+
+```blood
+provide { bloodpact.sys.Napi, bloodpact.Live(env, info), Addon.Live } { Addon.Node.dispatch(env, info) }
+```
+
 ## Types (`namespace bloodpact`)
 
 - `Value { pub raw: u64 }` (`Copy, Eq`): opaque `napi_value` handle.
@@ -34,6 +63,8 @@ Every op fails with `{ bloodpact.Error }`.
 - `boolean(v: bool) -> Value`
 - `int64(v: i64) -> Value`
 - `number(v: f64) -> Value`
+- `bigint_i64(v: i64) -> Value`
+- `bigint_u64(v: u64) -> Value`
 - `string(s: str) -> Value`
 - `object() -> Value`
 - `array(len: u64) -> Value`
@@ -45,9 +76,12 @@ Every op fails with `{ bloodpact.Error }`.
 - `type_of(val: Value) -> Kind`
 - `is_array(val: Value) -> bool`
 - `is_buffer(val: Value) -> bool`
+- `is_uint8_array(val: Value) -> bool`
 - `as_bool(val: Value) -> bool`
 - `as_i64(val: Value) -> i64`
 - `as_f64(val: Value) -> f64`
+- `as_bigint_i64(val: Value) -> Option<i64>` (`.None` if it does not fit)
+- `as_bigint_u64(val: Value) -> Option<u64>` (`.None` if it does not fit)
 - `as_str(val: Value) -> str`
 - `as_bytes(val: Value) -> Vec<u8>`
 - `as_external(val: Value) -> u64`
@@ -67,6 +101,8 @@ Every op fails with `{ bloodpact.Error }`.
 - `spawn_async_i64(label: str, op_id: u64, input: i64) -> Value`
 
 ## Patterns
+
+These examples use functions registered by hand with `m.export_fn`. The same bodies work in an `Api` layer that takes and returns `bloodpact.Value`.
 
 ### Owned Native State (`std.hot` + `External`)
 

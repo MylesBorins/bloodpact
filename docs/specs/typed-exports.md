@@ -71,7 +71,7 @@ Blood traits are pure, so `Data` cannot call Node. It converts between Blood typ
 | Blood | TypeScript | Rule |
 |---|---|---|
 | `bool`, `str` | `boolean`, `string` | |
-| `f64` | `number` | |
+| `f32`, `f64` | `number` | |
 | Integers up to 32 bits | `number` | Reject fractions and out-of-range values |
 | `i64`, `u64` | `bigint` | Reject out-of-range values |
 | `Vec<u8>` | `Uint8Array` | Copied; returns a `Buffer` |
@@ -79,14 +79,14 @@ Blood traits are pure, so `Data` cannot call Node. It converts between Blood typ
 | `Option<T>` | `T \| undefined` | `null` also accepted as input |
 | `()` | `void` | |
 | `Data` struct | `interface` | Field names become `camelCase`; an absent `Option` is omitted |
-| `Data` enum | Tagged union on `$` | Fieldless variants are strings |
+| `Data` enum | Tagged union on `$` | Fieldless variants are strings; positional fields are `_0`, `_1` |
 | `bloodpact.Value` | `unknown` | Escape hatch |
 
-Operation and parameter names convert from `snake_case` to `camelCase`. A name collision is a build error.
+Operation and parameter names convert from `snake_case` to `camelCase`. A name collision or a JavaScript reserved word is a build error.
 
 ### Errors
 
-Bad arguments throw `TypeError` naming the parameter, such as `width: expected number, got string`. A declared failure throws an `Error` with `name: "BloodError"`, `type` (the full Blood name), and `value` (the converted payload). A string `message` field becomes the error's message. A failure must be a struct that derives `Data`. `bloodpact.Error` keeps its current behavior.
+Bad arguments throw `TypeError` naming the parameter, such as `width: expected number, got string`. A declared failure throws an `Error` with `name: "BloodError"`, `type` (the full Blood name), and `value` (the converted payload). A string `message` field becomes the error's message. A failure is a struct or enum that derives `Data`. `bloodpact.Error` keeps its current behavior.
 
 ### CLI
 
@@ -99,7 +99,7 @@ Bad arguments throw `TypeError` naming the parameter, such as `width: expected n
 ## Phases
 
 1. **Spike (done).** `image.blood` runs on the derive as an external package: six operations, structs, optional arguments, byte buffers, declared failures, and generated types. Covers `bool`, `str`, `f64`, `u8`, `u32`, `i32`, `Vec`, and `Option`.
-2. **Sync exports.** Enums, 64-bit integers, the remaining integer widths, `bloodpact.Value`, and the `new` template. Port `pkg/core`, then `image.blood`.
+2. **Sync exports (done).** The full mapping, build-time checks, and the `new` template. `pkg/core` and `image.blood` both use it.
 3. **Async.** `@bloodpact.async` on an operation returns a `Promise` and runs on the libuv pool with any `Data` input and output, replacing the `i64`-only path.
 4. **Shared services.** Let one service run natively in Node, in Wasm, or on a server. Depends on the design of Blood's JS backend.
 
@@ -111,14 +111,13 @@ Bad arguments throw `TypeError` naming the parameter, such as `width: expected n
 * Tests cover a wrong argument type, a missing argument, and a declared failure.
 * An unsupported type fails `blood check` with a message naming the parameter.
 
-## Constraints for phase 2
+## Limits
 
 * Tested on Blood 0.0.26 only. `std.meta` can change between releases, so pin a minimum version.
 * Consumers need only the existing `allow_ffi: true` on the bloodpact dependency.
-* The compiler's error for an unsupported type names the type but not the parameter. The derive has to check types itself to meet the acceptance test.
-* `napi_is_buffer` also accepts `Float64Array` and `DataView`. `Vec<u8>` needs a check for `Uint8Array` specifically.
-* Interfaces use a struct's short name, so two structs with the same short name need a build error.
-* Every value passes through `Js`, which adds a copy for large buffers. Measure it before porting performance-sensitive addons.
+* Maps, tuples, recursive types, refined types, and nested `Option`s are build errors.
+* A struct or enum missing `@derive(bloodpact.Data)` is reported by the Blood compiler, which names the type but not the parameter.
+* Two types with the same short name fail when the addon loads, which `bloodpact build --esm` does.
 
 ## Open questions
 

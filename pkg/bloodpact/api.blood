@@ -37,8 +37,8 @@ pub fn bloodpact.internal.failure<T: Data>(path: str) -> Failure { Failure { pat
 
 pub fn bloodpact.internal.shape_of<T: Data>() -> Shape { T.shape() }
 
-pub fn bloodpact.internal.thrown<T: Data>(path: str, v: T) -> Error {
-    Error.Thrown { path: path.clone(), value: T.to_js(v) }
+pub fn bloodpact.internal.thrown<T: Data>(path: str, move v: T) -> Error {
+    Error.Thrown { path: path.clone(), value: T.to_js(move v) }
 }
 
 pub fn bloodpact.internal.unknown(id: u64) -> Error { Error.message("Unknown export id: $id") }
@@ -63,8 +63,8 @@ pub fn bloodpact.internal.args(env: u64, info: u64, params: Vec<Slot>) -> Vec<Js
     out
 }
 
-pub fn bloodpact.internal.reply<T: Data>(env: u64, v: T) -> u64 needs { bloodpact.sys.Napi } fails { Error } {
-    let js = T.to_js(v)
+pub fn bloodpact.internal.reply<T: Data>(env: u64, move v: T) -> u64 needs { bloodpact.sys.Napi } fails { Error } {
+    let js = T.to_js(move v)
     provide { Live(env, 0) } { write_js(js)?.raw }
 }
 
@@ -87,7 +87,7 @@ priv fn attach_meta(env: u64, exports: u64, names: Vec<str>, ops: Vec<Op>) needs
     provide { Live(env, 0) } {
         let meta = Node.object()?
         Node.set(meta, "exports", Node.string_array(names)?)?
-        Node.set(meta, "dts", Node.string(dts(ops))?)?
+        Node.set(meta, "dts", Node.string(dts(ops)?)?)?
         let key = Node.string("__bloodpact")?
         // napi_property_descriptor: only `name` and `value` are set, so it is read-only and hidden.
         let desc: [u64; 8] = [0, key.raw, 0, 0, 0, meta.raw, 0, 0]
@@ -137,12 +137,27 @@ priv fn read_js(val: Value, shape: Shape, at: str) -> Js needs { Node } fails { 
             }
             Js.Number { v }
         }
+        .Big { signed } => {
+            if kind != .BigInt { fail mismatch(at, "bigint", val)? }
+            if signed {
+                let .Some(v) = Node.as_bigint_i64(val)? else {
+                    fail Error.type_error("$at: expected a bigint from -2^63 to 2^63 - 1")
+                }
+                Js.I64 { v }
+            } else {
+                let .Some(v) = Node.as_bigint_u64(val)? else {
+                    fail Error.type_error("$at: expected a bigint from 0 to 2^64 - 1")
+                }
+                Js.U64 { v }
+            }
+        }
+        .Any => Js.Raw { v: val }
         .Str => {
             if kind != .String { fail mismatch(at, "string", val)? }
             Js.Str { v: Node.as_str(val)? }
         }
         .Bytes => {
-            if !Node.is_buffer(val)? { fail mismatch(at, "Uint8Array", val)? }
+            if !Node.is_uint8_array(val)? { fail mismatch(at, "Uint8Array", val)? }
             Js.Bytes { v: Node.as_bytes(val)? }
         }
         .List { of } => {
@@ -156,13 +171,34 @@ priv fn read_js(val: Value, shape: Shape, at: str) -> Js needs { Node } fails { 
         .Opt { of } => if kind == .Undefined || kind == .Null { Js.Undefined } else { read_js(val, of.view(), at)? }
         .Record { fields, .. } => {
             if kind != .Object { fail mismatch(at, "object", val)? }
-            let entries: Vec<Entry> = []
-            for f in fields {
-                entries.push(Entry { key: f.name.clone(), value: read_js(Node.get(val, f.name)?, f.shape, "$at.${f.name}")? })
+            Js.Record { entries: read_fields(val, fields, at)? }
+        }
+        .Union { cases, .. } => {
+            let tagged = kind == .Object
+            let tag = if tagged { Node.get(val, "$$")? } else { val }
+            if Node.type_of(tag)? == .String {
+                let name = Node.as_str(tag)?
+                for c in cases {
+                    if c.name == name && tagged == !c.fields.is_empty() {
+                        return Js.Case { name, entries: read_fields(val, c.fields, at)? }
+                    }
+                }
             }
-            Js.Record { entries }
+            fail Error.type_error("$at: expected ${std.text.join([ts_case_hint(c) for c in cases], " or ")}")
         }
     }
+}
+
+priv fn read_fields(val: Value, fields: Vec<Slot>, at: str) -> Vec<Entry> needs { Node } fails { Error } {
+    let entries: Vec<Entry> = []
+    for f in fields {
+        entries.push(Entry { key: f.name.clone(), value: read_js(Node.get(val, f.name)?, f.shape, "$at.${f.name}")? })
+    }
+    entries
+}
+
+priv fn ts_case_hint(c: Case) -> str {
+    if c.fields.is_empty() { "\"${c.name}\"" } else { "{ $$: \"${c.name}\" }" }
 }
 
 priv fn write_js(js: Js) -> Value needs { Node } fails { Error } {
@@ -177,22 +213,33 @@ priv fn write_js(js: Js) -> Value needs { Node } fails { Error } {
             for i in 0..items.len() { Node.array_set(arr, i, write_js(items[i])?)? }
             arr
         }
-        .Record { entries } => {
+        .I64 { v } => Node.bigint_i64(v)?
+        .U64 { v } => Node.bigint_u64(v)?
+        .Raw { v } => v
+        .Record { entries } => write_fields(Node.object()?, entries)?
+        .Case { name, entries } => {
+            let tag = Node.string(name)?
+            if entries.is_empty() { return tag }
             let obj = Node.object()?
-            for e in entries {
-                if e.value is .Undefined { continue }
-                Node.set(obj, e.key, write_js(e.value)?)?
-            }
-            obj
+            Node.set(obj, "$$", tag)?
+            write_fields(obj, entries)?
         }
     }
+}
+
+priv fn write_fields(obj: Value, entries: Vec<Entry>) -> Value needs { Node } fails { Error } {
+    for e in entries {
+        if e.value is .Undefined { continue }
+        Node.set(obj, e.key, write_js(e.value)?)?
+    }
+    obj
 }
 
 /// Throws a declared failure: an `Error` named `BloodError` with `type` and `value`. A string
 /// `message` field becomes the error's message.
 priv fn throw_failure(env: u64, path: str, value: Js) needs { bloodpact.sys.Napi } fails { Error } {
     let text = path.clone()
-    if value is .Record { entries } {
+    if value is .Record { entries } | .Case { entries, .. } {
         for e in entries {
             if e.key == "message" && e.value is .Str { v } { text = v.clone() }
         }
@@ -216,11 +263,13 @@ priv fn ts_type(shape: Shape) -> str {
         .Void => "void"
         .Bool => "boolean"
         .Float | .Int { .. } => "number"
+        .Big { .. } => "bigint"
+        .Any => "unknown"
         .Str => "string"
         .Bytes => "Uint8Array"
         .List { of } => if of.view() is .Opt { .. } { "(${ts_type(of.view())})[]" } else { "${ts_type(of.view())}[]" }
         .Opt { of } => "${ts_type(of.view())} | undefined"
-        .Record { name, .. } => name.clone()
+        .Record { name, .. } | .Union { name, .. } => name.clone()
     }
 }
 
@@ -228,29 +277,52 @@ priv fn ts_slot(s: Slot, optional: bool) -> str {
     if optional && s.shape is .Opt { of } { "${s.name}?: ${ts_type(of.view())}" } else { "${s.name}: ${ts_type(s.shape)}" }
 }
 
-priv fn ts_interfaces(shape: Shape, mut seen: Vec<str>, mut out: str) {
+/// Claims `name` for the type at `path`; false when that type is already written.
+priv fn ts_claim(name: str, path: str, mut names: Vec<str>, mut paths: Vec<str>) -> bool fails { Error } {
+    for i in 0..names.len() {
+        if names[i] != name { continue }
+        if paths[i] == path { return false }
+        fail Error.message("`${paths[i]}` and `$path` would both be the TypeScript type `$name`; rename one")
+    }
+    names.push(name.clone())
+    paths.push(path.clone())
+    true
+}
+
+priv fn ts_named(shape: Shape, mut names: Vec<str>, mut paths: Vec<str>, mut out: str) fails { Error } {
     match shape {
-        .List { of } | .Opt { of } => ts_interfaces(of.view(), mut seen, mut out)
-        .Record { name, fields } => {
-            if seen.contains(name) { return }
-            seen.push(name.clone())
-            for f in fields { ts_interfaces(f.shape, mut seen, mut out) }
+        .List { of } | .Opt { of } => ts_named(of.view(), mut names, mut paths, mut out)?
+        .Record { name, path, fields } => {
+            if !ts_claim(name, path, mut names, mut paths)? { return }
+            for f in fields { ts_named(f.shape, mut names, mut paths, mut out)? }
             out.push("export interface $name {\n")
             for f in fields { out.push("  ${ts_slot(f, true)};\n") }
             out.push("}\n")
+        }
+        .Union { name, path, cases } => {
+            if !ts_claim(name, path, mut names, mut paths)? { return }
+            let arms: Vec<str> = []
+            for c in cases {
+                for f in c.fields { ts_named(f.shape, mut names, mut paths, mut out)? }
+                if c.fields.is_empty() { arms.push("\"${c.name}\""); continue }
+                let slots = [ts_slot(f, true) for f in c.fields]
+                arms.push("{ $$: \"${c.name}\"; ${std.text.join(slots, "; ")} }")
+            }
+            out.push("export type $name = ${if arms.is_empty() { "never" } else { std.text.join(arms, " | ") }};\n")
         }
         _ => ()
     }
 }
 
 /// TypeScript declarations for `ops`.
-pub fn dts(ops: Vec<Op>) -> str {
+pub fn dts(ops: Vec<Op>) -> str fails { Error } {
     let out = "// Generated by bloodpact\n"
-    let seen: Vec<str> = []
+    let names: Vec<str> = []
+    let paths: Vec<str> = []
     for op in ops {
-        for p in op.params { ts_interfaces(p.shape, mut seen, mut out) }
-        ts_interfaces(op.result, mut seen, mut out)
-        for f in op.fails { ts_interfaces(f.shape, mut seen, mut out) }
+        for p in op.params { ts_named(p.shape, mut names, mut paths, mut out)? }
+        ts_named(op.result, mut names, mut paths, mut out)?
+        for f in op.fails { ts_named(f.shape, mut names, mut paths, mut out)? }
     }
     for op in ops {
         let notes: Vec<str> = []
@@ -278,6 +350,13 @@ pub fn dts(ops: Vec<Op>) -> str {
 
 priv fn sig(name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
     std.meta.ParamSig { name: name.clone(), ty, convention: .Read, attrs: [], refined: .None }
+}
+
+/// Names that cannot be a JavaScript export or parameter.
+priv const RESERVED: str = " arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield "
+
+priv fn check_name(name: str, at: str) fails { std.meta.Refused } {
+    if RESERVED.contains(" $name ") { fail refuse(at, "`$name` is a reserved word in JavaScript; rename it") }
 }
 
 priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
@@ -322,15 +401,19 @@ priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
             fail std.meta.Refused { field: op.sig.name.clone(), reason: "two operations export the name `$name`" }
         }
         names.push(name.clone())
+        check_name(name, op.sig.name)?
+        check_type(s, op.sig.return_type, "the result of ${op.sig.name}")?
 
         let slots: Vec<std.meta.Expr> = []
         let steps: Vec<std.meta.Step> = []
         let call_args: Vec<std.meta.CallArg> = []
         for k in 0..op.sig.params.len() {
             let p = op.sig.params[k]
-            if std.meta.is_inout(p.convention) {
-                fail std.meta.Refused { field: "${op.sig.name}.${p.name}", reason: "`mut` parameters cannot come from JavaScript" }
-            }
+            let where_at = "${op.sig.name}.${p.name}"
+            if std.meta.is_inout(p.convention) { fail refuse(where_at, "`mut` parameters cannot come from JavaScript") }
+            if p.refined is .Some(_) { fail refuse(where_at, "refined types cannot cross to JavaScript; use the base type") }
+            check_name(bloodpact.internal.camel(p.name), where_at)?
+            check_type(s, p.ty, where_at)?
             slots.push(quote { $slot::<$(p.ty)>($(bloodpact.internal.camel(p.name))) })
             let items = std.meta.local(mut b, "bp_items")
             let at = std.meta.u64_lit(mut b, k)
@@ -345,22 +428,19 @@ priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
         for d in op.sig.fails {
             if d.id == error.id { passes = true; continue }
             let f_info = std.meta.def_info(s, d)
-            let .Struct { fields, .. } = f_info.shape else {
-                fail std.meta.Refused { field: op.sig.name.clone(), reason: "failure `${f_info.path}` must be a struct deriving `bloodpact.Data`" }
-            }
             let f_ty = std.meta.push_ty(mut b, .Named { def: d, args: [] })
             failures.push(quote { $failure::<$(f_ty)>($(f_info.path)) })
-            let pats: Vec<std.meta.PatField> = []
-            let inits: Vec<std.meta.FieldInit> = []
-            for f in fields {
-                let bind = "bp_e_".concat(f.name)
-                inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, bind) })
-                pats.push(std.meta.PatField { name: f.name.clone(), pat: std.meta.bind_pat(mut b, bind) })
+            for row in rows_of(f_info)? {
+                let (variant, fields) = row
+                let inits: Vec<std.meta.FieldInit> = []
+                for f in fields {
+                    inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, "bp_e_".concat(f.name)) })
+                }
+                let pat = bind_all(mut b, d, variant, "bp_e_", fields)
+                let rebuilt = construct(mut b, d, variant, std.meta.is_positional(fields.view_of()), inits)
+                let value = quote { $thrown::<$(f_ty)>($(f_info.path), $rebuilt) }
+                catches.push(std.meta.arm(mut b, pat, std.meta.push_expr(mut b, .Fail { value })))
             }
-            let rebuilt = quote { $d { ..$inits } }
-            let value = quote { $thrown::<$(f_ty)>($(f_info.path), $rebuilt) }
-            let pat = std.meta.push_pat(mut b, .Struct { ty: d, fields: pats })
-            catches.push(std.meta.arm(mut b, pat, std.meta.push_expr(mut b, .Fail { value })))
         }
         op_exprs.push(quote { $op_fn($name, $(op.doc), [..$slots], $shape_of::<$(op.sig.return_type)>(), [..$failures]) })
 
@@ -371,7 +451,7 @@ priv fn api_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Ref
         if catches.len() > 0 { called = std.meta.push_expr(mut b, .Try { body: called, arms: catches, pass_on: passes }) }
         let out = std.meta.local(mut b, "bp_out")
         steps.push(std.meta.Step.Let { name: "bp_out", ty: op.sig.return_type, value: called })
-        let tail = quote { $reply::<$(op.sig.return_type)>($env, $out)? }
+        let tail = quote { $reply::<$(op.sig.return_type)>($env, move $out)? }
         let body = std.meta.seq(mut b, steps, tail)
         let read = quote { $args($env, $info_p, [..$slots])? }
         body = std.meta.let_expr(mut b, "bp_items", items_ty, read, body)

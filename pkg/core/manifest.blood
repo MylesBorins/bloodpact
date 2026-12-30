@@ -1,5 +1,6 @@
 namespace core
 
+@derive(bloodpact.Data)
 pub struct ManifestInfo {
     pub name: str
     pub version: str

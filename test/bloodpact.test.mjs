@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { describe, it } from "node:test";
@@ -27,14 +27,8 @@ describe("bloodpact self-hosted core addon", () => {
   });
 
   it("scans export_fn registrations into JS string arrays", () => {
-    const libSrc = readFileSync(join(ROOT, "pkg", "core", "lib.blood"), "utf8");
-    const exports = core.scanExports(libSrc);
-    assert.ok(Array.isArray(exports));
-    assert.ok(exports.includes("ping"));
-    assert.ok(exports.includes("parseManifest"));
-    assert.ok(exports.includes("scanExports"));
-    assert.ok(exports.includes("generateEsmWrapper"));
-    assert.ok(exports.includes("generateDts"));
+    const src = 'm.export_fn("ping", 0)?\n// m.export_fn("old", 1)?\nm.export_fn("parseManifest", 1)?\n';
+    assert.deepEqual(core.scanExports(src), ["ping", "parseManifest"]);
   });
 
   it("generates ESM wrapper and TypeScript declarations", () => {
@@ -135,6 +129,148 @@ describe("bloodpact N-API type conversions & error handling", () => {
   });
 });
 
+describe("typed exports", () => {
+  const scalars = {
+    byte: 255, short: 65535, word: 2 ** 32 - 1, tiny: -128, small: -32768, int: -(2 ** 31), single: 0.5,
+    big: -(2n ** 63n), huge: 2n ** 64n - 1n,
+  };
+
+  it("round-trips every number type at its limits", () => {
+    assert.deepEqual(core.echoScalars(scalars), scalars);
+    for (const n of [2n ** 53n - 1n, 2n ** 53n + 1n, 2n ** 63n - 1n, -(2n ** 53n) - 1n]) {
+      assert.equal(core.echoScalars({ ...scalars, big: n }).big, n);
+    }
+    assert.equal(core.echoScalars({ ...scalars, huge: 2n ** 53n + 1n }).huge, 2n ** 53n + 1n);
+  });
+
+  it("rejects numbers outside a type's range", () => {
+    const bad = {
+      byte: 256, short: -1, word: 2 ** 32, tiny: 128, small: 1.5, int: 2 ** 31, single: "1",
+      big: 2n ** 63n, huge: -1n,
+    };
+    for (const [key, value] of Object.entries(bad)) {
+      assert.throws(() => core.echoScalars({ ...scalars, [key]: value }), (err) => {
+        assert.equal(err.name, "TypeError");
+        assert.ok(err.message.startsWith(`value.${key}: `), err.message);
+        return true;
+      });
+    }
+    assert.throws(() => core.echoScalars({ ...scalars, big: 1 }), { message: "value.big: expected bigint, got number" });
+  });
+
+  it("round-trips enums as strings and tagged objects", () => {
+    for (const shape of ["Dot", { $: "Circle", radius: 1.5 }, { $: "Pair", _0: 3, _1: "x" }, { $: "Pair", _0: 3 }]) {
+      assert.deepEqual(core.echoShape(shape), shape);
+    }
+    for (const bad of ["Circle", { $: "Dot" }, { $: "Nope" }, {}, null, 1]) {
+      assert.throws(() => core.echoShape(bad), {
+        name: "TypeError",
+        message: 'value: expected "Dot" or { $: "Circle" } or { $: "Pair" }',
+      });
+    }
+    assert.throws(() => core.echoShape({ $: "Circle" }), { message: "value.radius: expected number, got undefined" });
+  });
+
+  it("round-trips nested arrays, bytes, optionals and passed-through values", () => {
+    const anyValue = Symbol("same");
+    const out = core.echoNested({
+      shapes: ["Dot", { $: "Circle", radius: 2 }], grid: [[1, 2], []], blobs: [new Uint8Array([1, 2])],
+      maybe: ["a", undefined, null], anyValue,
+    });
+    assert.deepEqual(out.shapes, ["Dot", { $: "Circle", radius: 2 }]);
+    assert.deepEqual(out.grid, [[1, 2], []]);
+    assert.deepEqual([...out.blobs[0]], [1, 2]);
+    assert.deepEqual(out.maybe, ["a", undefined, undefined]);
+    assert.equal(out.anyValue, anyValue);
+    assert.throws(
+      () => core.echoNested({ shapes: [], grid: [[1], [2, "x"]], blobs: [], maybe: [], anyValue }),
+      { message: "value.grid[1][1]: expected number, got string" },
+    );
+  });
+
+  it("accepts only Uint8Array as bytes", () => {
+    assert.deepEqual([...core.reverseBuffer(new Uint8Array([1, 2, 3]).subarray(1))], [3, 2]);
+    for (const bad of [new Float64Array(1), new Uint8ClampedArray(1), new DataView(new ArrayBuffer(8)), [1]]) {
+      assert.throws(() => core.reverseBuffer(bad), { name: "TypeError" });
+    }
+  });
+
+  it("throws declared failures as BloodError", () => {
+    const caught = (kind) => {
+      try {
+        core.failWith(kind);
+      } catch (err) {
+        assert.ok(err instanceof Error);
+        return { name: err.name, type: err.type, message: err.message, value: err.value };
+      }
+    };
+    assert.deepEqual(caught("rejected"), {
+      name: "BloodError", type: "core.Rejected", message: "not allowed", value: { message: "not allowed", code: 7 },
+    });
+    assert.deepEqual(caught("busy"), {
+      name: "BloodError", type: "core.Broken", message: "core.Broken", value: { $: "Busy", retryAfter: 30 },
+    });
+    assert.equal(caught("other").value, "Offline");
+  });
+
+  it("passes on exceptions thrown while reading arguments", () => {
+    const boom = new RangeError("from a getter");
+    assert.throws(() => core.echoScalars({ get byte() { throw boom; } }), (err) => err === boom);
+  });
+
+  it("generates declarations that TypeScript checks", () => {
+    const { dts, exports } = core.__bloodpact;
+    assert.deepEqual(Object.keys(core), exports);
+    const tmp = mkdtempSync(join(tmpdir(), "bloodpact-dts-"));
+    try {
+      writeFileSync(join(tmp, "index.d.mts"), dts);
+      cpSync(join(ROOT, "fixtures", "types.mts"), join(tmp, "types.mts"));
+      const tsc = join(ROOT, "node_modules", "typescript", "bin", "tsc");
+      const args = [tsc, "--noEmit", "--strict", "--module", "nodenext", "--target", "es2022", "types.mts"];
+      const res = spawnSync(process.execPath, args, { cwd: tmp, encoding: "utf8" });
+      assert.equal(res.status, 0, res.stdout + res.stderr);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses unsupported declarations at build time and names where they are", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bloodpact-refuse-"));
+    const demoDir = join(tmp, "refuse");
+    const cli = join(ROOT, "bin", "bloodpact.mjs");
+    const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd: demoDir, encoding: "utf8" });
+    try {
+      const made = spawnSync(process.execPath, [cli, "new", demoDir, "--local", join(ROOT, "pkg", "bloodpact")], { encoding: "utf8" });
+      assert.equal(made.status, 0, made.stderr);
+      const lib = readFileSync(join(demoDir, "lib.blood"), "utf8");
+      const cases = [
+        ["@derive(bloodpact.Api) pub service Bad { fn go(when: (u32, u32)) }", /go\.when: this type cannot cross/],
+        ["@derive(bloodpact.Api) pub service Bad { fn go(m: std.Map<str, u32>) }", /go\.m: `.*Map.*` cannot cross/],
+        ["@derive(bloodpact.Api) pub service Bad { fn go() -> (u32, u32) }", /the result of go: this type cannot cross/],
+        ["@derive(bloodpact.Api) pub service Bad { fn go(mut n: u32) }", /go\.n: `mut` parameters/],
+        ["@derive(bloodpact.Api) pub service Bad { fn go_on(); fn goOn() }", /two operations export the name `goOn`/],
+        ["@derive(bloodpact.Api) pub service Bad { fn delete() }", /`delete` is a reserved word/],
+        ["@derive(bloodpact.Data) pub struct Tree { kids: Vec<Tree> }", /kids: recursive types cannot cross/],
+        ["@derive(bloodpact.Data) pub struct Twice { v: Option<Option<u32>> }", /v: .*nested `Option`/],
+      ];
+      for (const [source, expected] of cases) {
+        writeFileSync(join(demoDir, "lib.blood"), `${lib}\n${source}\n`);
+        const res = run("check");
+        assert.notEqual(res.status, 0, source);
+        assert.match(res.stdout + res.stderr, expected);
+      }
+      const twoNames = lib.replace("    fn add(", "    fn one() -> Item\n    fn two() -> demo_other.Item\n    fn add(")
+        .replace("    fn add(a: i32, b: i32) -> i32 {", "    fn one() -> Item { Item { n: 1 } }\n    fn two() -> demo_other.Item { demo_other.Item { n: 1 } }\n    fn add(a: i32, b: i32) -> i32 {");
+      writeFileSync(join(demoDir, "lib.blood"), `${twoNames}\n@derive(bloodpact.Data)\npub struct Item { n: u32 }\n@derive(bloodpact.Data)\npub struct demo_other.Item { n: u32 }\n`);
+      const built = run("build", "--esm");
+      assert.notEqual(built.status, 0);
+      assert.match(built.stdout + built.stderr, /would both be the TypeScript type `Item`/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("bloodpact CLI end-to-end", () => {
   it("scaffolds, builds, and tests a brand-new standalone addon via `bloodpact new`", () => {
     const tmp = mkdtempSync(join(tmpdir(), "bloodpact-e2e-"));
@@ -148,6 +284,11 @@ describe("bloodpact CLI end-to-end", () => {
       const r2 = spawnSync(process.execPath, [cli, "build", "--esm"], { cwd: demoDir, encoding: "utf8" });
       assert.equal(r2.status, 0, r2.stderr);
       assert.ok(existsSync(join(demoDir, "package.lock")), "first build must create package.lock");
+
+      assert.match(
+        readFileSync(join(demoDir, "index.d.ts"), "utf8"),
+        /Greets someone by name\.\n \*\/\nexport declare function greet\(name: string\): string;/,
+      );
 
       const r3 = spawnSync(process.execPath, [cli, "test"], { cwd: demoDir, encoding: "utf8" });
       assert.equal(r3.status, 0, r3.stderr);

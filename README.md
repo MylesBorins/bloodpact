@@ -2,7 +2,7 @@
 
 Node-API (N-API v8) bindings and CLI for writing native Node.js extensions in [Blood](https://github.com/anomalyco/blood).
 
-Write extensions with Blood's effect system (`needs { bloodpact.Node }`) and error handling (`fails { bloodpact.Error }`), compile straight to `.node` binaries with no C++ or `node-gyp`, and publish prebuilt multi-platform packages to npm.
+Declare exports as a Blood service, get argument checks and TypeScript types generated for you, compile straight to `.node` binaries with no C++ or `node-gyp`, and publish prebuilt multi-platform packages to npm.
 
 > Pre-alpha: Blood itself is pre-1.0 (`v0.0.26`). `bloodpact` supports macOS (`darwin-arm64`) and Linux (`linux-x64-gnu`, `linux-arm64-gnu`) with Node.js >= 22.
 
@@ -35,51 +35,39 @@ The first build runs `blood pkg lock` to create `package.lock`. Commit it.
 
 ## Writing an extension (`lib.blood`)
 
-The active JS runtime is exposed as a Blood service (`bloodpact.Node`) backed by `bloodpact.Live`. Handlers declare `needs { bloodpact.Node } fails { bloodpact.Error }` with no context threading, raw FFI types, or `std.Unsafe`.
+Declare the addon as a Blood service. `@derive(bloodpact.Api)` generates the argument checks, dispatch, registration and TypeScript declarations.
 
 ```blood
 namespace my_addon
 
-priv fn greet() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let name = bloodpact.Node.arg_str(0)?
-    bloodpact.Node.string("Hello from Blood, $name!")?
+@derive(bloodpact.Api)
+pub service Addon {
+    /// Greets someone by name.
+    fn greet(name: str) -> str
+    fn add(a: i32, b: i32) -> i32
 }
 
-priv fn add() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let a = bloodpact.Node.arg_i64(0)?
-    let b = bloodpact.Node.arg_i64(1)?
-    bloodpact.Node.int64(a + b)?
+pub layer Addon.Live: Addon {
+    fn greet(name: str) -> str { "Hello from Blood, $name!" }
+    fn add(a: i32, b: i32) -> i32 { a + b }
 }
 
 @c_fn("bloodpact_dispatch")
 pub fn dispatch(env: u64, info: u64) -> u64 {
-    provide { bloodpact.sys.Napi, bloodpact.Live(env, info) } {
-        bloodpact.finish(env, try {
-            match bloodpact.dispatch_id(env, info)? {
-                0 => greet()?
-                1 => add()?
-                id => fail bloodpact.Error.message("Unknown export id: $id")
-            }
-        })
-    }
+    provide { bloodpact.sys.Napi, Addon.Live } { Addon.Node.dispatch(env, info) }
 }
 
 @export("napi_register_module_v1")
 pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
-    provide { bloodpact.sys.Napi } {
-        bloodpact.init(env, exports) { m =>
-            try {
-                m.export_fn("greet", 0)?
-                m.export_fn("add", 1)?
-            }
-        }
-    }
+    provide { bloodpact.sys.Napi } { Addon.Node.register(env, exports) }
 }
 ```
 
+The two entry points at the end never change. To add an export, add a function to the service and its layer. Names become `camelCase` in JavaScript.
+
 ### Importing from Node.js
 
-`bloodpact build --esm` emits `index.mjs` and `index.d.ts` with named exports:
+`bloodpact build --esm` emits `index.mjs` and a typed `index.d.ts` with named exports:
 
 ```js
 import { greet, add } from "./index.mjs";
@@ -95,12 +83,48 @@ import addon from "./my_addon.node";
 console.log(addon.greet("Node"));
 ```
 
-## Supported JS interop
+## Types and errors
 
-- Primitives and containers: `i64`, `f64`, `bool`, UTF-8 `str`, `Object`, `Array`, `Buffer`, `null`, `undefined`.
-- Errors: `bloodpact.Error.message(...)` throws JS `Error`; `bloodpact.Error.type_error(...)` throws JS `TypeError`.
-- Owned native structs: box any `std.Storable` struct with `std.hot.box_new`, hand it to JS via `bloodpact.Node.external(handle)?`, mutate with `std.hot.try_with_box_mut`, and free with `std.hot.try_box_drop`.
-- Async work: call `bloodpact.Node.spawn_async_i64(label, op_id, input)?` to run pure Blood computation on Node's libuv worker threadpool and resolve a JS `Promise`.
+| Blood | TypeScript | Notes |
+|---|---|---|
+| `bool`, `str` | `boolean`, `string` | |
+| `f32`, `f64` | `number` | |
+| Integers up to 32 bits | `number` | Fractions and out-of-range values throw `TypeError` |
+| `i64`, `u64` | `bigint` | Out-of-range values throw `TypeError` |
+| `Vec<u8>` | `Uint8Array` | Copied; results are Node `Buffer`s |
+| `Vec<T>` | `T[]` | |
+| `Option<T>` | `T \| undefined` | `null` is accepted; absent fields are omitted |
+| Struct deriving `bloodpact.Data` | `interface` | |
+| Enum deriving `bloodpact.Data` | Union tagged with `$` | Variants without fields are strings; positional fields are `_0`, `_1` |
+| `bloodpact.Value` | `unknown` | Passed through unread |
+
+Bad arguments throw a `TypeError` that names the argument, such as `width: expected number, got string`.
+
+List expected failures in `fails`. A failure is a struct or enum deriving `bloodpact.Data`, thrown as an `Error` with `name: "BloodError"`, a `type` and a `value`:
+
+```blood
+@derive(bloodpact.Data)
+pub struct NotFound { message: str, id: u32 }
+
+@derive(bloodpact.Api)
+pub service Users {
+    fn name_of(id: u32) -> str fails { NotFound }
+}
+```
+
+```js
+try {
+  nameOf(7);
+} catch (err) {
+  if (err.type === "my_addon.NotFound") console.log(err.message, err.value.id);
+}
+```
+
+`fails { bloodpact.Error }` throws a plain `Error` or `TypeError` instead.
+
+## Working with Node directly
+
+For owned native structs, promises or work on libuv's thread pool, take and return `bloodpact.Value` and call the `bloodpact.Node` service. Give the layer `needs { bloodpact.Node }`, and add `bloodpact.Live(env, info)` to `provide` in `dispatch`. You can also register exports by hand with `m.export_fn`.
 
 See [skills/bloodpact/references/api.md](skills/bloodpact/references/api.md) and [pkg/core/lib.blood](pkg/core/lib.blood) for full examples.
 
@@ -149,7 +173,7 @@ npx skills sync
 
 ## Repo layout
 
-- `pkg/bloodpact`: Blood library (`sys.blood` raw N-API C ABI bindings, `node.blood` `service Node` and `layer Live`, `types.blood`, `lib.blood`, and `c/trampoline.c`).
+- `pkg/bloodpact`: Blood library (`sys.blood` raw N-API C ABI bindings, `api.blood` and `data.blood` derives, `node.blood` `service Node` and `layer Live`, `types.blood`, `lib.blood`, and `c/trampoline.c`).
 - `pkg/core`: Blood addon used by the CLI to parse `package.blood` manifests, scan `export_fn` calls, and generate loaders, `.d.ts` files, and CI workflows.
 - `bin/bloodpact.mjs`: Zero-dependency Node CLI that bootstraps `.bloodpact/core.node` on first run and drives builds and tests.
 - `skills/bloodpact`: Agent skill (`SKILL.md` + `references/api.md`).
