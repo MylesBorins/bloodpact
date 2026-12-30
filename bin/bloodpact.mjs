@@ -70,7 +70,9 @@ export function compileAddon({ cwd, pkgName, outPath, dev = false }) {
   if (os === "darwin") {
     linkArgs = ["-shared", "-Wl,-undefined,dynamic_lookup", `-Wl,-force_load,${archivePath}`, "-o", outPath];
   } else if (os === "linux") {
-    linkArgs = ["-shared", "-Wl,--whole-archive", archivePath, "-Wl,--no-whole-archive", "-o", outPath];
+    // Blood registers a thread-exit destructor, so the addon must stay mapped after Node closes it
+    // with a Worker: threads that ran Blood code may exit later.
+    linkArgs = ["-shared", "-Wl,-z,nodelete", "-Wl,--whole-archive", archivePath, "-Wl,--no-whole-archive", "-o", outPath];
   } else {
     throw new Error(`Unsupported platform '${os}' (macOS and Linux are supported in v0.1)`);
   }

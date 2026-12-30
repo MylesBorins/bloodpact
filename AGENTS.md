@@ -29,6 +29,7 @@ Orientation, invariants, and workflow rules for contributors and AI agents worki
 10. **`bloodpact_dispatch` has three modes.** `c/trampoline.c` calls it with a null `env` to run an async job on a worker thread and with a null `info` to settle its promise. Node never passes either as null. Only `Js` crosses threads.
 11. **Traps become JS errors in C.** A Blood trap makes `bloodpact_dispatch` return 0, so `c/trampoline.c` checks `blood_last_trap_code()` after every call.
 12. **Generated ESM locals start with `$`.** Blood names cannot contain `$`, so exports never collide with loader code.
+13. **Linux addons link with `-z nodelete`.** Blood's thread-exit destructor lives in the addon, and Node can unload the addon when a Worker ends while threads that ran Blood code are still alive.
 
 ## Development and verification
 

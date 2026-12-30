@@ -285,7 +285,7 @@ describe("typed exports", () => {
       const w = new Worker(${JSON.stringify(source)}, { eval: true });
       setTimeout(() => w.terminate().then(() => console.log("terminated")), 60);`;
     const res = spawnSync(process.execPath, ["-e", script], { encoding: "utf8" });
-    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual({ status: res.status, signal: res.signal }, { status: 0, signal: null }, res.stderr);
     assert.match(res.stdout, /terminated/);
   });
 
