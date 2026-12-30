@@ -13,6 +13,11 @@ jobs:
       matrix:
         os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
         node: ["22", "24", "26"]
+        blood: [latest]
+        include:
+          - os: ubuntu-24.04
+            node: "26"
+            blood: "0.0.26" # The oldest version that `bin/bloodpact.mjs` accepts.
 
     runs-on: ${{ matrix.os }}
 
@@ -30,6 +35,8 @@ jobs:
           sudo apt-get install -y clang
 
       - name: Install Blood
+        env:
+          BLOOD_VERSION: ${{ matrix.blood }}
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"

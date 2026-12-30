@@ -85,6 +85,7 @@ npx bloodpact test
    ```bash
    npx bloodpact init-ci
    ```
+   The workflows pin the installed Blood version, because `package.lock` ties packages from Blood to it. To upgrade, install the new version, then run `blood pkg update` and `npx bloodpact init-ci` again.
 3. Reserve the root and platform packages on npm once (checks ownership, publishes root first as `0.0.0-bootstrap --tag bootstrap`, prints OIDC access URLs):
    ```bash
    npx bloodpact bootstrap-npm

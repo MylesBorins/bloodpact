@@ -4,7 +4,7 @@ Node-API (N-API v8) bindings and CLI for writing native Node.js extensions in [B
 
 Put `@derive(bloodpact.Export)` above a Blood function, get argument checks and TypeScript types generated for you, compile straight to `.node` binaries with no C++ or `node-gyp`, and publish prebuilt multi-platform packages to npm.
 
-> Pre-alpha: Blood itself is pre-1.0 (`v0.0.26`). `bloodpact` supports macOS (`darwin-arm64`) and Linux (`linux-x64-gnu`, `linux-arm64-gnu`) with Node.js >= 22.
+> Pre-alpha: Blood itself is pre-1.0. `bloodpact` supports macOS (`darwin-arm64`) and Linux (`linux-x64-gnu`, `linux-arm64-gnu`) with Node.js >= 22.
 
 ## Live example
 
@@ -173,7 +173,7 @@ To work with JavaScript values directly, take and return `bloodpact.Value` and d
 |---|---|
 | `bloodpact new <dir> [--name PKG] [--local PATH]` | Scaffold a standalone Blood + Node addon project |
 | `bloodpact build [--dev \| --release] [--pkg NAME] [--out PATH] [--target-name]` | Compile a Blood package into a `.node` addon with its `index.mjs` and `index.d.mts` |
-| `bloodpact init-ci [--ci-only]` | Generate 3-platform `.github/workflows/ci.yml` and `release.yml` (npm OIDC Trusted Publishing) |
+| `bloodpact init-ci [--ci-only]` | Generate 3-platform `.github/workflows/ci.yml` and `release.yml` (npm OIDC Trusted Publishing), pinned to the installed Blood version |
 | `bloodpact bootstrap-npm [--dry-run]` | Check ownership and publish initial `0.0.0-bootstrap` packages so npm OIDC can be configured |
 | `bloodpact prepublish [--artifacts DIR]` | Generate `npm/<triple>/package.json`, copy built `.node` binaries, and stamp `optionalDependencies` |
 | `bloodpact check` | Run `blood check` |
@@ -192,7 +192,7 @@ To ship prebuilt `.node` binaries via `optionalDependencies` so end users never 
      "targets": ["darwin-arm64", "linux-x64-gnu", "linux-arm64-gnu"]
    }
    ```
-2. Run `npx bloodpact init-ci` to generate `.github/workflows/ci.yml` and `release.yml`.
+2. Run `npx bloodpact init-ci` to generate `.github/workflows/ci.yml` and `release.yml`. They install the Blood version you have now, because `package.lock` ties packages from Blood to it. To upgrade, install the new version, then run `blood pkg update` and `npx bloodpact init-ci` again.
 3. Run `npx bloodpact bootstrap-npm` once to publish `0.0.0-bootstrap` placeholders (root first, then platform packages), and enable npm Trusted Publishing (`release.yml`) at each printed URL.
 4. Release with `npm version minor && git push && git push --tags`. CI builds and tests all three targets, runs `bloodpact prepublish` to stamp `optionalDependencies`, and publishes all platform packages and the root package via OIDC.
 
