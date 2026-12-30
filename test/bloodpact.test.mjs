@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { describe, it } from "node:test";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const core = createRequire(import.meta.url)("../.bloodpact/core.node");
 
@@ -342,6 +342,153 @@ describe("typed exports", () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+const CLI = join(ROOT, "bin", "bloodpact.mjs");
+const read = (...path) => readFileSync(join(ROOT, ...path), "utf8");
+const bloodBlocks = (markdown) => [...markdown.matchAll(/```blood\n(.*?)```/gs)].map((m) => m[1]);
+
+/** Scaffolds an addon with a new `lib.blood` and passes `run`, a CLI runner, to `check`. */
+function withAddon(name, lib, check) {
+  const tmp = mkdtempSync(join(tmpdir(), "bloodpact-addon-"));
+  const dir = join(tmp, name);
+  try {
+    const made = spawnSync(process.execPath, [CLI, "new", dir, "--local", join(ROOT, "pkg", "bloodpact")], { encoding: "utf8" });
+    assert.equal(made.status, 0, made.stderr);
+    writeFileSync(join(dir, "lib.blood"), lib);
+    const run = (...args) => {
+      const res = spawnSync(process.execPath, args, { cwd: dir, encoding: "utf8" });
+      assert.equal(res.status, 0, res.stdout + res.stderr);
+      return res.stdout;
+    };
+    check(dir, run);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+const entryPoints = (service, layers) => `
+@c_fn("bloodpact_dispatch")
+pub fn dispatch(env: u64, info: u64) -> u64 {
+    ${layers}
+}
+
+@export("napi_register_module_v1")
+pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
+    provide { bloodpact.sys.Napi } { ${service}.Node.register(env, exports) }
+}
+`;
+
+describe("addons that register exports by hand", () => {
+  it("still build and run, including the documented async example", () => {
+    const asyncExample = bloodBlocks(read("skills", "bloodpact", "references", "api.md")).at(-1);
+    assert.match(asyncExample, /spawn_async_i64/);
+    withAddon("manual", `namespace manual\n\n${read("fixtures", "manual.blood")}\n${asyncExample}`, (dir, run) => {
+      run(CLI, "build", "--esm");
+      assert.match(readFileSync(join(dir, "index.d.ts"), "utf8"), /function greet\(\.\.\.args: unknown\[\]\): unknown;/);
+      const out = run("--input-type=module", "-e", `
+        import { greet, add, describe, reverse, asyncSum } from "./index.mjs";
+        const thrown = (fn) => { try { fn(); } catch (e) { return [e.name, e.code ?? null]; } };
+        console.log(JSON.stringify([
+          greet("Node"), add(20, 22), describe(["a", "b"]), describe([], 1).extra, [...reverse(Buffer.from([1, 2, 3]))],
+          await asyncSum(100), thrown(() => greet(1)), thrown(() => add(1)),
+          thrown(() => add(9223372036854774784, 9223372036854774784)), add(1, 2),
+        ]));`);
+      assert.deepEqual(JSON.parse(out), [
+        "Hello, Node!", 42, { count: 2, names: ["a", "b"], extra: false }, true, [3, 2, 1],
+        5050, ["TypeError", null], ["TypeError", null], ["Error", "ERR_BLOOD_TRAP"], 3,
+      ]);
+    });
+  });
+});
+
+describe("documentation", () => {
+  it("has a skill example that works with bloodpact fetched from Git, as in a real project", () => {
+    const example = bloodBlocks(read("skills", "bloodpact", "SKILL.md"))[0].replace("namespace my_addon", "namespace fetched");
+    const extra = `
+@derive(bloodpact.Data)
+pub struct Halved { value: u32, label: Option<str> }
+@derive(bloodpact.Data)
+pub enum Refused { Odd { value: u32 } }
+`;
+    const lib = example
+      .replace("    fn add(a: i32, b: i32) -> i32\n", "    fn add(a: i32, b: i32) -> i32\n    @bloodpact.async fn halve(n: u32) -> Halved fails { Refused }\n")
+      .replace("{ a + b }\n", `{ a + b }
+    fn halve(n: u32) -> Halved fails { Refused } {
+        if n % 2 == 1 { fail Refused.Odd { value: n } }
+        Halved { value: n / 2, label: .None }
+    }
+`);
+    assert.match(lib, /fn halve\(n: u32\) -> Halved fails \{ Refused \} \{/);
+    withAddon("fetched", lib + extra, (dir, run) => {
+      const repo = join(dir, "..", "repo");
+      cpSync(join(ROOT, "pkg", "bloodpact"), join(repo, "pkg", "bloodpact"), { recursive: true });
+      const git = (...args) => {
+        const id = ["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"];
+        const res = spawnSync("git", [...id, ...args], { cwd: repo, encoding: "utf8" });
+        assert.equal(res.status, 0, res.stderr);
+        return res.stdout.trim();
+      };
+      git("init", "-q");
+      git("add", "-A");
+      git("commit", "-qm", "snapshot");
+      const source = `.Git { url: "${pathToFileURL(repo)}", rev: "${git("rev-parse", "HEAD")}", path: "pkg/bloodpact" }`;
+      const manifest = readFileSync(join(dir, "package.blood"), "utf8");
+      const pinned = manifest.replace('.Path { path: "vendor/bloodpact" }', source);
+      assert.notEqual(pinned, manifest);
+      writeFileSync(join(dir, "package.blood"), pinned);
+      rmSync(join(dir, "vendor"), { recursive: true });
+      rmSync(join(dir, "workspace.blood"));
+      rmSync(join(dir, "package.lock"), { force: true });
+
+      run(CLI, "build", "--esm");
+      const out = run("--input-type=module", "-e", `
+        import { greet, add, halve } from "./index.mjs";
+        const err = await halve(3).catch((e) => e);
+        console.log(JSON.stringify([greet("Git"), add(1, 2), await halve(8), err.name, err.type, err.value]));`);
+      assert.deepEqual(JSON.parse(out), [
+        "Hello from Blood, Git!", 3, { value: 4 }, "BloodError", "fetched.Refused", { $: "Odd", value: 3 },
+      ]);
+    });
+  });
+
+  it("has README examples that compile", () => {
+    const [main, ...others] = bloodBlocks(read("README.md"));
+    withAddon("readme", [main.replace("namespace my_addon", "namespace readme"), ...others].join("\n"), (_dir, run) => {
+      run(CLI, "check");
+    });
+  });
+
+  it("has a native state example that works", () => {
+    const [provide, state] = bloodBlocks(read("skills", "bloodpact", "references", "api.md"));
+    const lib = `namespace state\n\n${state}${entryPoints("Counters", provide.trim().replaceAll("Addon.", "Counters."))}`;
+    withAddon("state", lib, (_dir, run) => {
+      run(CLI, "build", "--esm");
+      const out = run("--input-type=module", "-e", `
+        import * as m from "./index.mjs";
+        const c = m.create(10);
+        console.log(m.add(c, 5), m.drop(c), m.drop(c));`);
+      assert.equal(out, "15 true false\n");
+    });
+  });
+
+  it("lists every command, option and bloodpact.Node function", () => {
+    const cli = read("bin", "bloodpact.mjs");
+    const skill = read("skills", "bloodpact", "SKILL.md");
+    const readme = read("README.md");
+    const commands = [...cli.matchAll(/cmd === "([a-z-]+)"/g)].map((m) => m[1]);
+    const options = [...cli.matchAll(/arg === "(--[a-z-]+)"/g)].map((m) => m[1]);
+    assert.ok(commands.length >= 8 && options.length >= 9);
+    for (const command of commands) {
+      assert.ok(skill.includes(`bloodpact ${command}`), `SKILL.md is missing \`bloodpact ${command}\``);
+      assert.ok(readme.includes(`bloodpact ${command}`), `README.md is missing \`bloodpact ${command}\``);
+    }
+    for (const option of options) assert.ok(readme.includes(option), `README.md is missing ${option}`);
+
+    const service = /pub service Node \{(.*?)\n\}/s.exec(read("pkg", "bloodpact", "node.blood"))[1];
+    const documented = [...read("skills", "bloodpact", "references", "api.md").matchAll(/^- `([a-z0-9_]+)\(/gm)].map((m) => m[1]);
+    assert.deepEqual(documented.sort(), [...service.matchAll(/^    fn ([a-z0-9_]+)\(/gm)].map((m) => m[1]).sort());
   });
 });
 
