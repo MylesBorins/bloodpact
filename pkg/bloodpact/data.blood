@@ -1,0 +1,495 @@
+namespace bloodpact
+
+/// A JavaScript value held in Blood memory. `Data` converts Blood types to and from it without
+/// calling Node, because trait functions cannot declare `needs`.
+pub enum Js {
+    Undefined
+    Bool { v: bool }
+    Number { v: f64 }
+    I64 { v: i64 }
+    U64 { v: u64 }
+    Str { v: str }
+    Bytes { v: Vec<u8> }
+    List { items: Vec<Js> }
+    Record { entries: Vec<Entry> }
+    /// An enum variant: a string when it has no fields, else an object tagged with `$`.
+    Case { name: str, entries: Vec<Entry> }
+    /// A JS value passed through unread.
+    Raw { v: Value }
+}
+
+/// One property of a `Js.Record` or `Js.Case`.
+pub struct Entry { pub key: str, pub value: Js }
+
+/// What a type looks like from JavaScript. Drives argument checks and TypeScript output.
+pub enum Shape {
+    Void
+    Bool
+    Float
+    Int { min: f64, max: f64 }
+    Big { signed: bool }
+    Str
+    Bytes
+    Any
+    List { of: Box<Shape> }
+    Opt { of: Box<Shape> }
+    Record { name: str, path: str, fields: Vec<Slot> }
+    Union { name: str, path: str, cases: Vec<Case> }
+}
+
+/// A named position in a record or parameter list.
+pub struct Slot { pub name: str, pub shape: Shape }
+
+/// One variant of a `Shape.Union`.
+pub struct Case { pub name: str, pub fields: Vec<Slot> }
+
+/// Converts a Blood type to and from `Js`. Derive it on structs and enums with
+/// `@derive(bloodpact.Data)`. The `vec_*` functions let `u8` represent `Vec<u8>` as bytes.
+@deriver(
+    bloodpact.derive_data,
+    uses: [
+        bloodpact.internal.slot, bloodpact.internal.record, bloodpact.internal.entry,
+        bloodpact.internal.record_js, bloodpact.internal.fields_of, bloodpact.internal.take,
+        bloodpact.internal.union, bloodpact.internal.case, bloodpact.internal.case_js,
+        bloodpact.internal.case_name, bloodpact.internal.bad_case, bloodpact.Js, std.Vec,
+    ],
+)
+pub trait Data {
+    fn shape() -> Shape
+    fn to_js(move v: Self) -> Js
+    fn from_js(move j: Js) -> Self fails { Error }
+    fn vec_shape() -> Shape { Shape.List { of: Box.new(Self.shape()) } }
+    fn vec_to_js(move v: Vec<Self>) -> Js {
+        let items: Vec<Js> = Vec.with_capacity(v.len())
+        for x in move v { items.push(Self.to_js(move x)) }
+        Js.List { items }
+    }
+    fn vec_of_bytes(move _v: Vec<u8>) -> Vec<Self> fails { Error } { fail Error.type_error("Expected array") }
+}
+
+impl Data for () {
+    fn shape() -> Shape { Shape.Void }
+    fn to_js(move _v: ()) -> Js { Js.Undefined }
+    fn from_js(move _j: Js) -> () fails { Error } { () }
+}
+
+impl Data for Value {
+    fn shape() -> Shape { Shape.Any }
+    fn to_js(move v: Value) -> Js { Js.Raw { v } }
+    fn from_js(move j: Js) -> Value fails { Error } {
+        match j { .Raw { v } => v, _ => fail Error.type_error("Expected a value") }
+    }
+}
+
+impl Data for bool {
+    fn shape() -> Shape { Shape.Bool }
+    fn to_js(move v: bool) -> Js { Js.Bool { v } }
+    fn from_js(move j: Js) -> bool fails { Error } {
+        match j { .Bool { v } => v, _ => fail Error.type_error("Expected boolean") }
+    }
+}
+
+impl Data for str {
+    fn shape() -> Shape { Shape.Str }
+    fn to_js(move v: str) -> Js { Js.Str { v } }
+    fn from_js(move j: Js) -> str fails { Error } {
+        match move j { .Str { v } => v, _ => fail Error.type_error("Expected string") }
+    }
+}
+
+priv fn number_of(j: Js) -> f64 fails { Error } {
+    match j { .Number { v } => v, _ => fail Error.type_error("Expected number") }
+}
+
+impl Data for f64 {
+    fn shape() -> Shape { Shape.Float }
+    fn to_js(move v: f64) -> Js { Js.Number { v } }
+    fn from_js(move j: Js) -> f64 fails { Error } { number_of(j)? }
+}
+
+impl Data for f32 {
+    fn shape() -> Shape { Shape.Float }
+    fn to_js(move v: f32) -> Js { Js.Number { v: v.to_f64() } }
+    fn from_js(move j: Js) -> f32 fails { Error } { number_of(j)?.to_f32() }
+}
+
+// `read_js` has already checked that integers are whole and in range.
+impl Data for u8 {
+    fn shape() -> Shape { Shape.Int { min: 0.0, max: 255.0 } }
+    fn to_js(move v: u8) -> Js { Js.Number { v: v.to_f64() } }
+    fn from_js(move j: Js) -> u8 fails { Error } { number_of(j)?.to_u8() }
+    fn vec_shape() -> Shape { Shape.Bytes }
+    fn vec_to_js(move v: Vec<u8>) -> Js { Js.Bytes { v } }
+    fn vec_of_bytes(move v: Vec<u8>) -> Vec<u8> fails { Error } { v }
+}
+
+impl Data for u16 {
+    fn shape() -> Shape { Shape.Int { min: 0.0, max: 65535.0 } }
+    fn to_js(move v: u16) -> Js { Js.Number { v: v.to_f64() } }
+    fn from_js(move j: Js) -> u16 fails { Error } { number_of(j)?.to_u16() }
+}
+
+impl Data for u32 {
+    fn shape() -> Shape { Shape.Int { min: 0.0, max: 4294967295.0 } }
+    fn to_js(move v: u32) -> Js { Js.Number { v: v.to_f64() } }
+    fn from_js(move j: Js) -> u32 fails { Error } { number_of(j)?.to_u32() }
+}
+
+impl Data for i8 {
+    fn shape() -> Shape { Shape.Int { min: -128.0, max: 127.0 } }
+    fn to_js(move v: i8) -> Js { Js.Number { v: v.to_f64() } }
+    fn from_js(move j: Js) -> i8 fails { Error } { number_of(j)?.to_i8() }
+}
+
+impl Data for i16 {
+    fn shape() -> Shape { Shape.Int { min: -32768.0, max: 32767.0 } }
+    fn to_js(move v: i16) -> Js { Js.Number { v: v.to_f64() } }
+    fn from_js(move j: Js) -> i16 fails { Error } { number_of(j)?.to_i16() }
+}
+
+impl Data for i32 {
+    fn shape() -> Shape { Shape.Int { min: -2147483648.0, max: 2147483647.0 } }
+    fn to_js(move v: i32) -> Js { Js.Number { v: v.to_f64() } }
+    fn from_js(move j: Js) -> i32 fails { Error } { number_of(j)?.to_i32() }
+}
+
+impl Data for i64 {
+    fn shape() -> Shape { Shape.Big { signed: true } }
+    fn to_js(move v: i64) -> Js { Js.I64 { v } }
+    fn from_js(move j: Js) -> i64 fails { Error } {
+        match j { .I64 { v } => v, _ => fail Error.type_error("Expected bigint") }
+    }
+}
+
+impl Data for u64 {
+    fn shape() -> Shape { Shape.Big { signed: false } }
+    fn to_js(move v: u64) -> Js { Js.U64 { v } }
+    fn from_js(move j: Js) -> u64 fails { Error } {
+        match j { .U64 { v } => v, _ => fail Error.type_error("Expected bigint") }
+    }
+}
+
+impl<T: Data> Data for Vec<T> {
+    fn shape() -> Shape { T.vec_shape() }
+    fn to_js(move v: Vec<T>) -> Js { T.vec_to_js(move v) }
+    fn from_js(move j: Js) -> Vec<T> fails { Error } {
+        match move j {
+            .Bytes { v } => T.vec_of_bytes(move v)?
+            .List { items } => {
+                let out: Vec<T> = Vec.with_capacity(items.len())
+                for x in move items { out.push(T.from_js(move x)?) }
+                out
+            }
+            _ => fail Error.type_error("Expected array")
+        }
+    }
+}
+
+impl<T: Data> Data for Option<T> {
+    fn shape() -> Shape { Shape.Opt { of: Box.new(T.shape()) } }
+    fn to_js(move v: Option<T>) -> Js {
+        match move v { .Some(x) => T.to_js(move x), .None => Js.Undefined }
+    }
+    fn from_js(move j: Js) -> Option<T> fails { Error } {
+        if j is .Undefined { return .None }
+        .Some(T.from_js(move j)?)
+    }
+}
+
+// --- Helpers called by derived code ---
+
+pub fn bloodpact.internal.slot<T: Data>(name: str) -> Slot {
+    Slot { name: name.clone(), shape: T.shape() }
+}
+
+pub fn bloodpact.internal.record(name: str, path: str, move fields: Vec<Slot>) -> Shape {
+    Shape.Record { name: name.clone(), path: path.clone(), fields }
+}
+
+pub fn bloodpact.internal.union(name: str, path: str, move cases: Vec<Case>) -> Shape {
+    Shape.Union { name: name.clone(), path: path.clone(), cases }
+}
+
+pub fn bloodpact.internal.case(name: str, move fields: Vec<Slot>) -> Case { Case { name: name.clone(), fields } }
+
+pub fn bloodpact.internal.entry<T: Data>(key: str, move v: T) -> Entry {
+    Entry { key: key.clone(), value: T.to_js(move v) }
+}
+
+pub fn bloodpact.internal.record_js(move entries: Vec<Entry>) -> Js { Js.Record { entries } }
+
+pub fn bloodpact.internal.case_js(name: str, move entries: Vec<Entry>) -> Js {
+    Js.Case { name: name.clone(), entries }
+}
+
+pub fn bloodpact.internal.case_name(j: Js) -> str fails { Error } {
+    match j { .Case { name, .. } => name.clone(), _ => fail Error.type_error("Expected a variant") }
+}
+
+pub fn bloodpact.internal.bad_case(name: str) -> Error { Error.type_error("Unknown variant `$name`") }
+
+/// The values of a record or variant in declaration order, as `read_js` built them.
+pub fn bloodpact.internal.fields_of(move j: Js) -> Vec<Js> fails { Error } {
+    let entries = match move j {
+        .Record { entries } => entries
+        .Case { entries, .. } => entries
+        _ => fail Error.type_error("Expected object")
+    }
+    let out: Vec<Js> = Vec.with_capacity(entries.len())
+    for e in move entries {
+        let Entry { value, .. } = move e
+        out.push(move value)
+    }
+    out
+}
+
+pub fn bloodpact.internal.take<T: Data>(mut items: Vec<Js>, i: u64) -> T fails { Error } {
+    if i >= items.len() { fail Error.type_error("Missing value $i") }
+    T.from_js(std.mem.replace(mut items[i], Js.Undefined))?
+}
+
+/// `snake_case` to `camelCase`.
+pub fn bloodpact.internal.camel(name: str) -> str {
+    let out = ""
+    let upper = false
+    for c in name.chars() {
+        if c == '_' && !out.is_empty() { upper = true; continue }
+        if upper && c < 128 { out.push_char(std.text.Char(std.text.ascii_upper(c.to_u8()).to_u32())) } else { out.push_char(c) }
+        upper = false
+    }
+    out
+}
+
+// --- Deriver ---
+
+priv fn refuse(at: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: at.clone(), reason: reason.clone() }
+}
+
+/// Whether a value of type `ty` can hold a `target`.
+priv fn reaches(s: std.meta.Schema, ty: std.meta.Ty, target: std.meta.Def, mut seen: Vec<u64>) -> bool {
+    match std.meta.ty_node(s, ty) {
+        .SelfType => true
+        .Named { def, args } => {
+            if def.id == target.id { return true }
+            for a in args { if reaches(s, a, target, mut seen) { return true } }
+            if std.meta.instance_item(s, ty, "std.Vec") is .Some(i) && reaches(s, i, target, mut seen) { return true }
+            if std.meta.instance_item(s, ty, "std.Option") is .Some(i) && reaches(s, i, target, mut seen) { return true }
+            if seen.contains(def.id) { return false }
+            seen.push(def.id)
+            match std.meta.def_info(s, def).shape {
+                .Struct { fields, .. } => { for f in fields { if reaches(s, f.ty, target, mut seen) { return true } } }
+                .Enum { variants, .. } => {
+                    for v in variants { for f in v.fields { if reaches(s, f.ty, target, mut seen) { return true } } }
+                }
+                _ => ()
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Refuses a type JavaScript cannot carry, naming where it was used. Structs and enums are left
+/// to the compiler, which knows whether they implement `Data`.
+priv fn check_type(s: std.meta.Schema, ty: std.meta.Ty, at: str) fails { std.meta.Refused } {
+    match std.meta.ty_node(s, ty) {
+        .Unit | .Bool | .Str => ()
+        .Scalar { kind } => if kind is .F16 || kind is .Bool { fail refuse(at, "this number type cannot cross to JavaScript") }
+        .Named { def, .. } => {
+            if std.meta.instance_item(s, ty, "std.Vec") is .Some(i) { check_type(s, i, at)?; return }
+            if std.meta.instance_item(s, ty, "std.Option") is .Some(i) {
+                if std.meta.instance_item(s, i, "std.Option") is .Some(_) {
+                    fail refuse(at, "JavaScript cannot tell the two levels of a nested `Option` apart")
+                }
+                check_type(s, i, at)?
+                return
+            }
+            let info = std.meta.def_info(s, def)
+            if info.path.starts_with("std.") || info.generic_path.starts_with("std.") {
+                fail refuse(at, "`${info.path}` cannot cross to JavaScript; of the std types, use `Vec` and `Option`")
+            }
+        }
+        _ => fail refuse(at, "this type cannot cross to JavaScript; use a struct or enum deriving `bloodpact.Data`")
+    }
+}
+
+/// Refuses a second name that is the same in JavaScript, such as `a_b` and `aB`.
+priv fn check_unique(mut taken: Vec<str>, name: str, at: str) fails { std.meta.Refused } {
+    if taken.contains(name) { fail refuse(at, "another name here is also `$name` in JavaScript; rename one") }
+    taken.push(name.clone())
+}
+
+/// `f`'s property name. Positional fields are `_0`, `_1` and so on.
+priv fn field_key(fields: Vec<std.meta.Field>, i: u64) -> str {
+    if std.meta.is_positional(fields.view_of()) { return "_$i" }
+    bloodpact.internal.camel(fields[i].name)
+}
+
+/// The struct or enum variant built from `inits`, one per field.
+priv fn construct(
+    mut b: std.meta.Builder,
+    def: std.meta.Def,
+    variant: Option<str>,
+    positional: bool,
+    move inits: Vec<std.meta.FieldInit>,
+) -> std.meta.Expr {
+    match variant {
+        .None => quote { $def { ..$inits } }
+        .Some(name) => {
+            if !positional {
+                return std.meta.push_expr(mut b, .EnumInit { ty: def, type_args: [], variant: name.clone(), fields: inits })
+            }
+            let args: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: .Move, value: i.value } for i in inits]
+            std.meta.push_expr(mut b, .Call { callee: def, type_args: [], has_member: true, member: name.clone(), args })
+        }
+    }
+}
+
+/// The fields of a struct (one row, no name) or of each variant of an enum.
+priv fn rows_of(info: std.meta.DefInfo) -> Vec<(Option<str>, Vec<std.meta.Field>)> fails { std.meta.Refused } {
+    match info.shape {
+        .Struct { linear: false, fields } => [(Option<str>.None, fields.clone())]
+        .Enum { linear: false, variants } => {
+            let out: Vec<(Option<str>, Vec<std.meta.Field>)> = []
+            for v in variants { out.push((Option.Some(v.name.clone()), v.fields.clone())) }
+            out
+        }
+        _ => fail refuse("", "`${info.path}` must be a non-linear struct or enum")
+    }
+}
+
+/// A pattern binding every field as `prefix` plus its name.
+priv fn bind_all(mut b: std.meta.Builder, def: std.meta.Def, variant: Option<str>, prefix: str, fields: Vec<std.meta.Field>) -> std.meta.Pat {
+    if variant is .Some(name) { return std.meta.variant_bind_pat(mut b, def, name, prefix, fields) }
+    let pats: Vec<std.meta.PatField> = []
+    for f in fields {
+        pats.push(std.meta.PatField { name: f.name.clone(), pat: std.meta.bind_pat(mut b, prefix.concat(f.name)) })
+    }
+    std.meta.push_pat(mut b, .Struct { ty: def, fields: pats })
+}
+
+priv fn data_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(s, "bloodpact.Data")?
+    let info = std.meta.def_info(s, s.target)
+    let rows = rows_of(info)?
+    let slot = std.meta.declared_use(s, "bloodpact.internal.slot")?
+    let record = std.meta.declared_use(s, "bloodpact.internal.record")?
+    let union_fn = std.meta.declared_use(s, "bloodpact.internal.union")?
+    let case_fn = std.meta.declared_use(s, "bloodpact.internal.case")?
+    let entry = std.meta.declared_use(s, "bloodpact.internal.entry")?
+    let record_js = std.meta.declared_use(s, "bloodpact.internal.record_js")?
+    let case_js = std.meta.declared_use(s, "bloodpact.internal.case_js")?
+    let case_name = std.meta.declared_use(s, "bloodpact.internal.case_name")?
+    let bad_case = std.meta.declared_use(s, "bloodpact.internal.bad_case")?
+    let fields_of = std.meta.declared_use(s, "bloodpact.internal.fields_of")?
+    let take = std.meta.declared_use(s, "bloodpact.internal.take")?
+    let target = s.target
+
+    let b = std.meta.builder(s)
+    let js_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "bloodpact.Js")?, args: [] })
+    let items_ty = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.Vec")?, args: [js_ty] })
+    let str_ty = std.meta.push_ty(mut b, .Str)
+    let v = std.meta.param(mut b, 0)
+    let is_enum = info.shape is .Enum { .. }
+    let shape = quote { $record($(info.name), $(info.path), []) }
+    let cases: Vec<std.meta.Expr> = []
+    let writes: Vec<std.meta.MatchArm> = []
+    let reads: Vec<std.meta.MatchArm> = []
+    let built = v
+    for row in rows {
+        let (variant, fields) = row
+        let slots: Vec<std.meta.Expr> = []
+        let entries: Vec<std.meta.Expr> = []
+        let inits: Vec<std.meta.FieldInit> = []
+        let keys: Vec<str> = []
+        for i in 0..fields.len() {
+            let f = fields[i]
+            let at = match variant { .Some(name) => "$name.${f.name}", .None => f.name.clone() }
+            if f.refined is .Some(_) { fail refuse(at, "refined types cannot cross to JavaScript; use the base type") }
+            check_type(s, f.ty, at)?
+            let seen: Vec<u64> = []
+            if reaches(s, f.ty, target, mut seen) { fail refuse(at, "recursive types cannot cross to JavaScript") }
+            let key = field_key(fields, i)
+            check_unique(mut keys, key, at)?
+            let bound = std.meta.local(mut b, "bp_f_".concat(f.name))
+            slots.push(quote { $slot::<$(f.ty)>($key) })
+            entries.push(quote { $entry::<$(f.ty)>($key, move $bound) })
+            let items = std.meta.local(mut b, "bp_items")
+            let n = std.meta.u64_lit(mut b, i)
+            inits.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $take::<$(f.ty)>(mut $items, $n)? } })
+        }
+        let pat = bind_all(mut b, target, variant, "bp_f_", fields)
+        let made = construct(mut b, target, variant, std.meta.is_positional(fields.view_of()), inits)
+        match variant {
+            .None => {
+                shape = quote { $record($(info.name), $(info.path), [..$slots]) }
+                writes.push(std.meta.arm(mut b, pat, quote { $record_js([..$entries]) }))
+                built = made
+            }
+            .Some(name) => {
+                cases.push(quote { $case_fn($name, [..$slots]) })
+                writes.push(std.meta.arm(mut b, pat, quote { $case_js($name, [..$entries]) }))
+                reads.push(std.meta.arm(mut b, std.meta.str_pat(mut b, name), made))
+            }
+        }
+    }
+    let scrut = std.meta.push_expr(mut b, .Move { value: v })
+    let to_js = std.meta.push_expr(mut b, .Match { scrutinee: scrut, arms: writes })
+    let steps: Vec<std.meta.Step> = []
+    if is_enum {
+        shape = quote { $union_fn($(info.name), $(info.path), [..$cases]) }
+        let name = std.meta.local(mut b, "bp_name")
+        let bad = std.meta.push_expr(mut b, .Fail { value: quote { $bad_case($name) } })
+        reads.push(std.meta.arm(mut b, std.meta.wild_pat(mut b), bad))
+        built = std.meta.push_expr(mut b, .Match { scrutinee: name, arms: reads })
+        steps.push(std.meta.Step.Let { name: "bp_name", ty: str_ty, value: quote { $case_name($v)? } })
+    }
+    steps.push(std.meta.Step.Let { name: "bp_items", ty: items_ty, value: quote { $fields_of(move $v)? } })
+    let from_js = std.meta.seq(mut b, steps, built)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "shape", overflow: .Default, body: shape },
+        std.meta.ImplFn { name: "to_js", overflow: .Default, body: to_js },
+        std.meta.ImplFn { name: "from_js", overflow: .Default, body: from_js },
+    ])
+}
+
+/// Deriver for `@derive(bloodpact.Data)`.
+@budget(max_steps: 2000000)
+pub fn derive_data(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { data_plan(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason }
+    }
+}
+
+@derive(Data)
+priv struct Pixel { x_pos: u32, tags: Vec<str>, raw: Vec<u8>, note: Option<str> }
+
+@derive(Data)
+priv enum Figure { Dot, Circle { radius: f64 }, Pair(i64, Pixel) }
+
+test "derived Data round-trips a struct and describes its shape" {
+    let back = Pixel.from_js(Pixel.to_js(Pixel { x_pos: 7, tags: ["a"], raw: [1u8, 2], note: .None }))?
+    assert back.x_pos == 7
+    assert back.tags == ["a"]
+    assert back.raw.len() == 2
+    assert back.note is .None
+    let .Record { name, path, fields } = Pixel.shape() else { assert false; return }
+    assert name == "Pixel" && path == "bloodpact.Pixel"
+    assert fields[0].name == "xPos"
+    assert fields[2].shape is .Bytes
+    assert bloodpact.internal.camel("été_a_b") == "étéAB"
+}
+
+test "derived Data round-trips every kind of enum variant" {
+    assert Figure.from_js(Figure.to_js(Figure.Dot))? is .Dot
+    let .Circle { radius } = Figure.from_js(Figure.to_js(Figure.Circle { radius: 1.5 }))? else { assert false; return }
+    assert radius == 1.5
+    let p = Pixel { x_pos: 1, tags: [], raw: [], note: .Some("n") }
+    let .Pair(n, q) = Figure.from_js(Figure.to_js(Figure.Pair(-9, p)))? else { assert false; return }
+    assert n == -9
+    assert q.note == Option.Some("n")
+    let .Union { cases, .. } = Figure.shape() else { assert false; return }
+    assert cases[0].fields.is_empty()
+    assert cases[2].fields[0].name == "_0"
+}

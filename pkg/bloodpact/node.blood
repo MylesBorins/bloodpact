@@ -29,12 +29,18 @@ pub service Node {
     fn boolean(value: bool) -> Value fails { Error }
     fn int64(value: i64) -> Value fails { Error }
     fn number(value: f64) -> Value fails { Error }
+    fn bigint_i64(value: i64) -> Value fails { Error }
+    fn bigint_u64(value: u64) -> Value fails { Error }
     fn string(s: str) -> Value fails { Error }
 
     // Extractors
     fn as_bool(val: Value) -> bool fails { Error }
     fn as_i64(val: Value) -> i64 fails { Error }
     fn as_f64(val: Value) -> f64 fails { Error }
+    /// `.None` when the bigint does not fit.
+    fn as_bigint_i64(val: Value) -> Option<i64> fails { Error }
+    /// `.None` when the bigint does not fit.
+    fn as_bigint_u64(val: Value) -> Option<u64> fails { Error }
     fn as_str(val: Value) -> str fails { Error }
     fn as_bytes(val: Value) -> Vec<u8> fails { Error }
 
@@ -54,6 +60,8 @@ pub service Node {
 
     // Buffers
     fn is_buffer(val: Value) -> bool fails { Error }
+    /// Whether `val` is a `Uint8Array`, which every Node `Buffer` is.
+    fn is_uint8_array(val: Value) -> bool fails { Error }
     fn buffer(bytes: [u8]) -> Value fails { Error }
 
     // Externals (opaque native handles backed by `std.hot`)
@@ -276,6 +284,36 @@ pub layer Live(env: u64, info: u64): Node needs { bloodpact.sys.Napi } {
         Value { raw: out }
     }
 
+    fn bigint_i64(value: i64) -> Value fails { Error } {
+        let out: u64 = 0
+        check_status(bloodpact.sys.Napi.create_bigint_int64(env, value, mut out), "napi_create_bigint_int64")?
+        Value { raw: out }
+    }
+
+    fn bigint_u64(value: u64) -> Value fails { Error } {
+        let out: u64 = 0
+        check_status(bloodpact.sys.Napi.create_bigint_uint64(env, value, mut out), "napi_create_bigint_uint64")?
+        Value { raw: out }
+    }
+
+    fn as_bigint_i64(val: Value) -> Option<i64> fails { Error } {
+        if !(raw_type_of(env, val)? is .BigInt) { fail Error.type_error("Expected bigint") }
+        let out: i64 = 0
+        let lossless = false
+        let st = bloodpact.sys.Napi.get_value_bigint_int64(env, val.raw, mut out, mut lossless)
+        check_status(st, "napi_get_value_bigint_int64")?
+        if lossless { .Some(out) } else { .None }
+    }
+
+    fn as_bigint_u64(val: Value) -> Option<u64> fails { Error } {
+        if !(raw_type_of(env, val)? is .BigInt) { fail Error.type_error("Expected bigint") }
+        let out: u64 = 0
+        let lossless = false
+        let st = bloodpact.sys.Napi.get_value_bigint_uint64(env, val.raw, mut out, mut lossless)
+        check_status(st, "napi_get_value_bigint_uint64")?
+        if lossless { .Some(out) } else { .None }
+    }
+
     fn string(s: str) -> Value fails { Error } { raw_string(env, s)? }
 
     fn as_bool(val: Value) -> bool fails { Error } { raw_as_bool(env, val)? }
@@ -349,6 +387,22 @@ pub layer Live(env: u64, info: u64): Node needs { bloodpact.sys.Napi } {
         let out = false
         check_status(bloodpact.sys.Napi.is_buffer(env, val.raw, mut out), "napi_is_buffer")?
         out
+    }
+
+    fn is_uint8_array(val: Value) -> bool fails { Error } {
+        let ok = false
+        check_status(bloodpact.sys.Napi.is_typedarray(env, val.raw, mut ok), "napi_is_typedarray")?
+        if !ok { return false }
+        let kind: i32 = 0
+        let len: u64 = 0
+        let data: u64 = 0
+        let array_buffer: u64 = 0
+        let offset: u64 = 0
+        let st = bloodpact.sys.Napi.get_typedarray_info(
+            env, val.raw, mut kind, mut len, mut data, mut array_buffer, mut offset,
+        )
+        check_status(st, "napi_get_typedarray_info")?
+        kind == bloodpact.sys.NAPI_UINT8_ARRAY
     }
 
     fn buffer(bytes: [u8]) -> Value fails { Error } {

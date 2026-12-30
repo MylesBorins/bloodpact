@@ -37,10 +37,7 @@ pub fn generate_platform_loader_str(binary_name: str, pkg_prefix: str, exports: 
     out.push("    );\n")
     out.push("  }\n")
     out.push("}\n\n")
-    if !exports.is_empty() {
-        let joined = std.text.join(exports, ", ")
-        out.push("export const { $joined } = addon;\n")
-    }
+    out.push(named_exports_str(exports))
     out.push("export default addon;\n")
     out
 }
@@ -249,7 +246,7 @@ test "generates platform-aware ESM loader" {
     assert loader.contains("linux-$${arch}-gnu")
     assert loader.contains("@fullbleed/fullbleed-$${triple}")
     assert loader.contains("addon = require(localPath);")
-    assert loader.contains("export const { probe, resize } = addon;")
+    assert loader.contains("export { $$probe as probe, $$resize as resize };")
 }
 
 test "generates platform package.json for darwin and linux" {

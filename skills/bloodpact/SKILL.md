@@ -10,7 +10,7 @@ Node-API (N-API v8) bindings and CLI for writing native `.node` extensions in Bl
 
 ## Prerequisites
 
-- Blood toolchain (`blood --version`; install via `curl -fsSL https://blood-lang.org/install.sh | sh`)
+- Blood 0.0.26 or newer (`blood --version`; install via `curl -fsSL https://blood-lang.org/install.sh | sh`)
 - Clang 16+ (`cc`)
 - Node.js >= 22
 
@@ -30,43 +30,44 @@ Add any Blood dependencies (for example `Dep { name: "image", source: .Blood }`)
 blood pkg lock
 ```
 
-### 2. Write Blood handlers
+### 2. Declare the exports
 
-Handlers declare `needs { bloodpact.Node } fails { bloodpact.Error }`. Never thread a context argument or expose `bloodpact.sys.Napi` or `std.Unsafe` in handler signatures.
+Declare the addon as a service with `@derive(bloodpact.Api)`. Add an export by adding a function to the service and its layer. The two entry points never change.
 
 ```blood
 namespace my_addon
 
-priv fn greet() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let name = bloodpact.Node.arg_str(0)?
-    bloodpact.Node.string("Hello from Blood, $name!")?
+@derive(bloodpact.Api)
+pub service Addon {
+    /// Greets someone by name.
+    fn greet(name: str) -> str
+    fn add(a: i32, b: i32) -> i32
+}
+
+pub layer Addon.Live: Addon {
+    fn greet(name: str) -> str { "Hello from Blood, $name!" }
+    fn add(a: i32, b: i32) -> i32 { a + b }
 }
 
 @c_fn("bloodpact_dispatch")
 pub fn dispatch(env: u64, info: u64) -> u64 {
-    provide { bloodpact.sys.Napi, bloodpact.Live(env, info) } {
-        bloodpact.finish(env, try {
-            match bloodpact.dispatch_id(env, info)? {
-                0 => greet()?
-                id => fail bloodpact.Error.message("Unknown export id: $id")
-            }
-        })
-    }
+    provide { bloodpact.sys.Napi, Addon.Live } { Addon.Node.dispatch(env, info) }
 }
 
 @export("napi_register_module_v1")
 pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
-    provide { bloodpact.sys.Napi } {
-        bloodpact.init(env, exports) { m =>
-            try {
-                m.export_fn("greet", 0)?
-            }
-        }
-    }
+    provide { bloodpact.sys.Napi } { Addon.Node.register(env, exports) }
 }
 ```
 
-For the full `bloodpact.Node` op list, owned native structs (`std.hot` + `External`), and libuv worker-thread `Promise`s, read [references/api.md](references/api.md).
+- Structs and enums that cross to JavaScript need `@derive(bloodpact.Data)`.
+- Declare expected failures as `fails { MyFailure }`, where `MyFailure` derives `bloodpact.Data`. JavaScript gets a `BloodError` with `type` and `value`.
+- Mark slow functions `@bloodpact.async` to run them on libuv's thread pool and return a `Promise`. They cannot use `bloodpact.Value` or `bloodpact.Node`.
+- A crash in Blood code, such as integer overflow, throws an `Error` with `code: "ERR_BLOOD_TRAP"`.
+- Prefer `u32`, `i32` or `f64` for everyday numbers. `i64` and `u64` are `bigint` in JavaScript.
+- Maps, tuples and recursive types cannot cross. The build names the argument that needs changing.
+
+For the type table, the `bloodpact.Node` op list, and owned native structs (`std.hot` + `External`), read [references/api.md](references/api.md).
 
 ### 3. Build and test
 
@@ -78,6 +79,7 @@ npx bloodpact test
 ```
 
 - Pure Blood unit tests run via `blood test --engine vm` (handled automatically by `bloodpact test`), because `_napi_*` symbols only exist inside the `node` process.
+- `npx bloodpact clean` removes `.bloodpact/` build artifacts.
 - `--target-name --esm` outputs `<binaryName>.<triple>.node`, a platform-aware `index.mjs` loader, and `index.d.ts`.
 
 ### 4. Ship prebuilt binaries via `optionalDependencies` + OIDC
@@ -109,4 +111,4 @@ npx bloodpact test
 - **Do not commit `optionalDependencies` stamped by `bloodpact prepublish`.** `prepublish` runs in the CI `publish` job right before `npm publish`; committing unpublished platform package versions breaks `npm ci`.
 - **Use a distinct Blood package name if wrapping a first-party Blood library.** For example, when wrapping `image`, name the Blood package `image_blood` in `package.blood` (with `bloodpact.binaryName: "image_blood"`) to avoid colliding with the `image` namespace.
 - **Avoid `@c_fn` with `provide` inside fetched packages.** Keep `@c_fn` entry points in the root consumer package.
-- **`std.hot` payloads must be `Storable`.** Stored closures cannot be placed in `std.hot`; use integer `op_id` static dispatch for callbacks and async jobs.
+- **`std.hot` payloads must be `Storable`.** Stored closures cannot be placed in `std.hot`; use integer IDs to choose what to run. `@bloodpact.async` functions need none of this.

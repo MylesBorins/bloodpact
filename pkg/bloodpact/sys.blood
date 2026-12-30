@@ -13,6 +13,8 @@ pub const NAPI_FUNCTION: i32 = 7
 pub const NAPI_EXTERNAL: i32 = 8
 pub const NAPI_BIGINT: i32 = 9
 
+pub const NAPI_UINT8_ARRAY: i32 = 1
+
 /// Raw Node-API (N-API v8) C ABI bindings.
 /// All handles (`napi_env`, `napi_value`, `napi_callback_info`, `void*`) are 64-bit pointers represented as `u64`.
 pub extern service Napi {
@@ -21,6 +23,11 @@ pub extern service Napi {
     fn async_i64_exec_ptr() -> std.ffi.CFn<fn(u64, u64) -> ()> = "bloodpact_async_i64_exec_ptr"
     fn async_i64_complete_ptr() -> std.ffi.CFn<fn(u64, i32, u64) -> ()> = "bloodpact_async_i64_complete_ptr"
     fn memcpy_from_raw(@ptr mut dst: [u8], src_addr: u64, len: std.ffi.CSize) = "bloodpact_memcpy"
+
+    // --- Async operations (see c/trampoline.c) ---
+    fn task_queue(env: u64, name: u64, job: u64) -> i32 = "bloodpact_task_queue"
+    fn task_job() -> u64 = "bloodpact_task_job"
+    fn task_trap(@ptr mut out: [u8], cap: std.ffi.CSize) -> u64 = "bloodpact_task_trap"
 
     // --- Functions & callbacks ---
     fn create_function(
@@ -62,6 +69,10 @@ pub extern service Napi {
     fn get_value_int64(env: u64, val: u64, mut out: i64) -> i32 = "napi_get_value_int64"
     fn create_double(env: u64, value: f64, mut out: u64) -> i32 = "napi_create_double"
     fn get_value_double(env: u64, val: u64, mut out: f64) -> i32 = "napi_get_value_double"
+    fn create_bigint_int64(env: u64, value: i64, mut out: u64) -> i32 = "napi_create_bigint_int64"
+    fn create_bigint_uint64(env: u64, value: u64, mut out: u64) -> i32 = "napi_create_bigint_uint64"
+    fn get_value_bigint_int64(env: u64, val: u64, mut out: i64, mut lossless: bool) -> i32 = "napi_get_value_bigint_int64"
+    fn get_value_bigint_uint64(env: u64, val: u64, mut out: u64, mut lossless: bool) -> i32 = "napi_get_value_bigint_uint64"
 
     // --- Strings (UTF-8) ---
     fn create_string_utf8(
@@ -120,6 +131,16 @@ pub extern service Napi {
 
     fn is_buffer(env: u64, val: u64, mut out: bool) -> i32 = "napi_is_buffer"
     fn get_buffer_info(env: u64, val: u64, mut data: u64, mut len: u64) -> i32 = "napi_get_buffer_info"
+    fn is_typedarray(env: u64, val: u64, mut out: bool) -> i32 = "napi_is_typedarray"
+    fn get_typedarray_info(
+        env: u64,
+        val: u64,
+        mut kind: i32,
+        mut len: u64,
+        mut data: u64,
+        mut array_buffer: u64,
+        mut offset: u64,
+    ) -> i32 = "napi_get_typedarray_info"
 
     // --- Externals (opaque native handles) ---
     fn create_external(
@@ -137,6 +158,7 @@ pub extern service Napi {
     fn resolve_deferred(env: u64, deferred: u64, resolution: u64) -> i32 = "napi_resolve_deferred"
     fn reject_deferred(env: u64, deferred: u64, rejection: u64) -> i32 = "napi_reject_deferred"
     fn create_error(env: u64, code: u64, msg: u64, mut out: u64) -> i32 = "napi_create_error"
+    fn create_type_error(env: u64, code: u64, msg: u64, mut out: u64) -> i32 = "napi_create_type_error"
 
     fn create_async_work(
         env: u64,
@@ -151,7 +173,10 @@ pub extern service Napi {
     fn queue_async_work(env: u64, work: u64) -> i32 = "napi_queue_async_work"
     fn delete_async_work(env: u64, work: u64) -> i32 = "napi_delete_async_work"
 
+    fn define_properties(env: u64, obj: u64, count: std.ffi.CSize, @ptr props: [u64]) -> i32 = "napi_define_properties"
+
     // --- Errors ---
+    fn throw_value(env: u64, error: u64) -> i32 = "napi_throw"
     fn throw_error(
         env: u64,
         code: Option<std.ffi.CStr>,
@@ -164,5 +189,6 @@ pub extern service Napi {
         msg: std.ffi.CStr,
     ) -> i32 = "napi_throw_type_error"
 
+    fn take_exception(env: u64, mut out: u64) -> i32 = "napi_get_and_clear_last_exception"
     fn is_exception_pending(env: u64, mut out: bool) -> i32 = "napi_is_exception_pending"
 }

@@ -7,33 +7,18 @@ pub struct Module {
     pub exports: u64
 }
 
+/// Throws `err`, unless a JS exception is already on its way out.
 priv fn throw_js_error(env: u64, err: Error) needs { bloodpact.sys.Napi } {
     let pending = false
-    let _st = bloodpact.sys.Napi.is_exception_pending(env, mut pending)
-    if pending {
-        return
-    }
-    provide { std.mem.Arena } {
-        match err {
-            .Message { text } => {
-                let cmsg = std.ffi.CStr.from_str(text) catch {
-                    std.Malformed { .. } => c"bloodpact error"
-                }
-                let _s = bloodpact.sys.Napi.throw_error(env, .None, cmsg)
-            }
-            .Type { text } => {
-                let cmsg = std.ffi.CStr.from_str(text) catch {
-                    std.Malformed { .. } => c"bloodpact type error"
-                }
-                let _s = bloodpact.sys.Napi.throw_type_error(env, .None, cmsg)
-            }
-            .NapiStatus { status, context } => {
-                let msg = "N-API error ($status) in $context"
-                let cmsg = std.ffi.CStr.from_str(msg) catch {
-                    std.Malformed { .. } => c"N-API error"
-                }
-                let _s = bloodpact.sys.Napi.throw_error(env, .None, cmsg)
-            }
+    let _ = bloodpact.sys.Napi.is_exception_pending(env, mut pending)
+    if pending { return }
+    try {
+        let val = error_value(env, err)?
+        check_status(bloodpact.sys.Napi.throw_value(env, val.raw), "napi_throw")?
+    } catch {
+        // Fails without effect when building the error left its own exception pending.
+        Error.Message { .. } | Error.Type { .. } | Error.NapiStatus { .. } | Error.Thrown { .. } => {
+            let _ = bloodpact.sys.Napi.throw_error(env, .None, c"bloodpact could not build an error")
         }
     }
 }
@@ -105,12 +90,18 @@ pub struct AsyncI64Job {
     pub op_id: u64
     pub input: i64
     pub output: i64
+    /// False when the work crashed before producing `output`.
+    pub done: bool = false
 }
 
 /// Runs inside `@c_fn("bloodpact_async_i64_exec")` on a libuv worker thread (no N-API calls allowed).
 pub fn handle_async_i64(data: u64, compute: (u64, i64) -> i64) {
+    let .Some(job) = std.hot.try_with_box_mut<AsyncI64Job, AsyncI64Job>(data) { mut job => job } else { return }
+    // Runs outside the box so that a crash leaves it readable.
+    let output = compute(job.op_id, job.input)
     let _ = std.hot.try_with_box_mut<AsyncI64Job, ()>(data) { mut job =>
-        job.output = compute(job.op_id, job.input)
+        job.output = output
+        job.done = true
     }
 }
 
@@ -119,12 +110,12 @@ pub fn complete_async_i64(env: u64, status: i32, data: u64) needs { bloodpact.sy
     let .Some(job) = std.hot.try_box_into_inner<AsyncI64Job>(data) else {
         return
     }
-    if status == bloodpact.sys.NAPI_OK {
+    if status == bloodpact.sys.NAPI_OK && job.done {
         let val: u64 = 0
         let _s1 = bloodpact.sys.Napi.create_int64(env, job.output, mut val)
         let _s2 = bloodpact.sys.Napi.resolve_deferred(env, job.deferred, val)
     } else {
-        let msg_bytes = std.bytes.of_str("Async work failed with status $status")
+        let msg_bytes = std.bytes.of_str(if status == bloodpact.sys.NAPI_OK { "Async work crashed" } else { "Async work failed with status $status" })
         let msg_val: u64 = 0
         let _s1 = bloodpact.sys.Napi.create_string_utf8(
             env, msg_bytes, std.ffi.CSize.from_u64(msg_bytes.len()), mut msg_val,

@@ -1,131 +1,84 @@
 namespace core
 
-priv fn ping() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    bloodpact.Node.string("pong from bloodpact core!")?
+@derive(bloodpact.Api)
+pub service Core {
+    fn ping() -> str
+    /// Parses a `package.blood` manifest.
+    fn parse_manifest(source: str) -> ManifestInfo
+    /// Lists the names registered with `export_fn` in Blood source.
+    fn scan_exports(source: str) -> Vec<str>
+    fn generate_esm_wrapper(addon_path: str, exports: Vec<str>) -> str
+    /// Untyped declarations for addons that register exports by hand.
+    fn generate_dts(exports: Vec<str>) -> str
+    fn generate_platform_loader(binary_name: str, pkg_prefix: str, exports: Vec<str>) -> str
+    fn generate_platform_pkg_json(
+        pkg_name: str,
+        version: str,
+        binary_file: str,
+        triple: str,
+        license: str,
+        repo_url: str,
+    ) -> str fails { bloodpact.Error }
+    fn generate_ci_yml() -> str
+    fn generate_release_yml(binary_name: str) -> str
+
+    // Used by the integration tests.
+    fn add_i64(a: bloodpact.Value, b: bloodpact.Value) -> bloodpact.Value fails { bloodpact.Error }
+    fn add_f64(a: f64, b: f64) -> f64
+    fn negate_bool(value: bool) -> bool
+    fn reverse_buffer(bytes: Vec<u8>) -> Vec<u8>
+    fn fail_with_error(message: str) fails { bloodpact.Error }
+    fn counter_new(start: i32) -> bloodpact.Value fails { bloodpact.Error }
+    fn counter_add(counter: bloodpact.Value, delta: i32) -> i32 fails { bloodpact.Error }
+    fn counter_drop(counter: bloodpact.Value) -> bool fails { bloodpact.Error }
+    fn async_sum(n: i32) -> bloodpact.Value fails { bloodpact.Error }
+    fn add_i32(a: i32, b: i32) -> i32
+    @bloodpact.async fn sum_async(values: Vec<u32>, scale: Option<u32>) -> f64
+    @bloodpact.async fn echo_async(value: Scalars, shape: Shape, bytes: Vec<u8>) -> Echoed
+    @bloodpact.async fn fail_async(kind: str) fails { Rejected, Broken, bloodpact.Error }
+    @bloodpact.async fn node_async() fails { bloodpact.Error }
+    /// Keeps a worker busy for about `ms` milliseconds.
+    @bloodpact.async fn spin_async(ms: u32)
+    fn echo_scalars(value: Scalars) -> Scalars
+    fn echo_shape(value: Shape) -> Shape
+    fn echo_nested(value: Nested) -> Nested
+    fn fail_with(kind: str) fails { Rejected, Broken }
 }
 
-priv fn parse_manifest() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let src = bloodpact.Node.arg_str(0)?
-    let info = parse_manifest_str(src)
-    let obj = bloodpact.Node.object()?
-    bloodpact.Node.set(obj, "name", bloodpact.Node.string(info.name)?)?
-    bloodpact.Node.set(obj, "version", bloodpact.Node.string(info.version)?)?
-    bloodpact.Node.set(obj, "hasFfi", bloodpact.Node.boolean(info.has_ffi)?)?
-    obj
+@derive(bloodpact.Data, Copy)
+pub struct Scalars {
+    byte: u8
+    short: u16
+    word: u32
+    tiny: i8
+    small: i16
+    int: i32
+    single: f32
+    big: i64
+    huge: u64
 }
 
-priv fn scan_exports() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let src = bloodpact.Node.arg_str(0)?
-    let names = scan_exports_str(src)
-    bloodpact.Node.string_array(names)?
-}
+@derive(bloodpact.Data)
+pub enum Shape { Dot, Circle { radius: f64 }, Pair(i32, Option<str>) }
 
-priv fn generate_esm_wrapper() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let rel_path = bloodpact.Node.arg_str(0)?
-    let exports = bloodpact.Node.arg_str_vec(1)?
-    bloodpact.Node.string(generate_esm_wrapper_str(rel_path, exports))?
-}
+@derive(bloodpact.Data)
+pub struct Echoed { value: Scalars, shape: Shape, bytes: Vec<u8> }
 
-priv fn generate_dts() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let exports = bloodpact.Node.arg_str_vec(0)?
-    bloodpact.Node.string(generate_dts_str(exports))?
-}
+@derive(bloodpact.Data)
+pub struct Nested { shapes: Vec<Shape>, grid: Vec<Vec<i32>>, blobs: Vec<Vec<u8>>, maybe: Vec<Option<str>>, any_value: bloodpact.Value }
 
-priv fn generate_platform_loader() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let binary_name = bloodpact.Node.arg_str(0)?
-    let pkg_prefix = bloodpact.Node.arg_str(1)?
-    let exports = bloodpact.Node.arg_str_vec(2)?
-    bloodpact.Node.string(generate_platform_loader_str(binary_name, pkg_prefix, exports))?
-}
+@derive(bloodpact.Data)
+pub struct Rejected { message: str, code: u32 }
 
-priv fn generate_platform_pkg_json() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let spec = PlatformPkgSpec {
-        pkg_name: bloodpact.Node.arg_str(0)?,
-        version: bloodpact.Node.arg_str(1)?,
-        binary_file: bloodpact.Node.arg_str(2)?,
-        triple: bloodpact.Node.arg_str(3)?,
-        license: bloodpact.Node.arg_str(4)?,
-        repo_url: bloodpact.Node.arg_str(5)?,
-    }
-    bloodpact.Node.string(generate_platform_pkg_json_str(spec)?)?
-}
-
-priv fn generate_ci_yml() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    bloodpact.Node.string(generate_ci_yml_str())?
-}
-
-priv fn generate_release_yml() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let binary_name = bloodpact.Node.arg_str(0)?
-    bloodpact.Node.string(generate_release_yml_str(binary_name))?
-}
-
-// --- Bridge type-exercise exports (used by integration tests) ---
-
-priv fn add_i64() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let a = bloodpact.Node.arg_i64(0)?
-    let b = bloodpact.Node.arg_i64(1)?
-    bloodpact.Node.int64(a + b)?
-}
-
-priv fn add_f64() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let a = bloodpact.Node.arg_f64(0)?
-    let b = bloodpact.Node.arg_f64(1)?
-    bloodpact.Node.number(a + b)?
-}
-
-priv fn negate_bool() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let v = bloodpact.Node.arg_bool(0)?
-    bloodpact.Node.boolean(!v)?
-}
-
-priv fn reverse_buffer() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let bytes = bloodpact.Node.arg_bytes(0)?
-    let n = bytes.len()
-    let out: Vec<u8> = Vec.with_capacity(n)
-    for i in 0..n {
-        out.push(bytes[n - 1 - i])
-    }
-    bloodpact.Node.buffer(out)?
-}
-
-priv fn fail_with_error() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let msg = bloodpact.Node.arg_str(0)?
-    fail bloodpact.Error.message(msg)
-}
-
-// --- M2: Stateful native handle (`std.hot` + `External`) & async libuv work ---
+@derive(bloodpact.Data, Copy)
+pub enum Broken { Offline, Busy { retry_after: u32 } }
 
 @derive(Copy)
 priv struct Counter {
     count: i64
 }
 
-priv fn counter_new() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let start = bloodpact.Node.arg_i64(0)?
-    let handle = std.hot.box_new(Counter { count: start })
-    bloodpact.Node.external(handle)?
-}
-
-priv fn counter_add() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let handle = bloodpact.Node.arg_external(0)?
-    let delta = bloodpact.Node.arg_i64(1)?
-    let next = std.hot.try_with_box_mut<Counter, i64>(handle) { mut c =>
-        c.count += delta
-        c.count
-    }
-    let .Some(val) = next else {
-        fail bloodpact.Error.message("Counter handle has been dropped")
-    }
-    bloodpact.Node.int64(val)?
-}
-
-priv fn counter_drop() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let handle = bloodpact.Node.arg_external(0)?
-    let dropped = std.hot.try_box_drop<Counter>(handle)
-    bloodpact.Node.boolean(dropped)?
-}
-
-priv fn sum_up_to(n: i64) -> i64 {
+priv fn sum_up_to(n: i64) -> i64 requires n >= 0 {
     let acc: i64 = 0
     let i: i64 = 1
     while i <= n {
@@ -135,9 +88,115 @@ priv fn sum_up_to(n: i64) -> i64 {
     acc
 }
 
-priv fn async_sum() -> bloodpact.Value needs { bloodpact.Node } fails { bloodpact.Error } {
-    let n = bloodpact.Node.arg_i64(0)?
-    bloodpact.Node.spawn_async_i64("bloodpact.asyncSum", 0, n)?
+pub layer Core.Live: Core needs { bloodpact.Node } {
+    fn ping() -> str { "pong from bloodpact core!" }
+    fn parse_manifest(source: str) -> ManifestInfo { parse_manifest_str(source) }
+    fn scan_exports(source: str) -> Vec<str> { scan_exports_str(source) }
+    fn generate_esm_wrapper(addon_path: str, exports: Vec<str>) -> str { generate_esm_wrapper_str(addon_path, exports) }
+    fn generate_dts(exports: Vec<str>) -> str { generate_dts_str(exports) }
+
+    fn generate_platform_loader(binary_name: str, pkg_prefix: str, exports: Vec<str>) -> str {
+        generate_platform_loader_str(binary_name, pkg_prefix, exports)
+    }
+
+    fn generate_platform_pkg_json(
+        pkg_name: str,
+        version: str,
+        binary_file: str,
+        triple: str,
+        license: str,
+        repo_url: str,
+    ) -> str fails { bloodpact.Error } {
+        generate_platform_pkg_json_str(PlatformPkgSpec {
+            pkg_name: pkg_name.clone(),
+            version: version.clone(),
+            binary_file: binary_file.clone(),
+            triple: triple.clone(),
+            license: license.clone(),
+            repo_url: repo_url.clone(),
+        })?
+    }
+
+    fn generate_ci_yml() -> str { generate_ci_yml_str() }
+    fn generate_release_yml(binary_name: str) -> str { generate_release_yml_str(binary_name) }
+
+    fn add_i64(a: bloodpact.Value, b: bloodpact.Value) -> bloodpact.Value fails { bloodpact.Error } {
+        bloodpact.Node.int64(bloodpact.Node.as_i64(a)? + bloodpact.Node.as_i64(b)?)?
+    }
+
+    fn add_f64(a: f64, b: f64) -> f64 { a + b }
+    fn negate_bool(value: bool) -> bool { !value }
+
+    fn reverse_buffer(bytes: Vec<u8>) -> Vec<u8> {
+        let n = bytes.len()
+        [bytes[n - 1 - i] for i in 0..n]
+    }
+
+    fn fail_with_error(message: str) fails { bloodpact.Error } { fail bloodpact.Error.message(message) }
+
+    fn counter_new(start: i32) -> bloodpact.Value fails { bloodpact.Error } {
+        bloodpact.Node.external(std.hot.box_new(Counter { count: start.to_i64() }))?
+    }
+
+    fn counter_add(counter: bloodpact.Value, delta: i32) -> i32 fails { bloodpact.Error } {
+        let handle = bloodpact.Node.as_external(counter)?
+        let next = std.hot.try_with_box_mut<Counter, i64>(handle) { mut c =>
+            c.count += delta.to_i64()
+            c.count
+        }
+        let .Some(val) = next else {
+            fail bloodpact.Error.message("Counter handle has been dropped")
+        }
+        val.to_i32()
+    }
+
+    fn counter_drop(counter: bloodpact.Value) -> bool fails { bloodpact.Error } {
+        std.hot.try_box_drop<Counter>(bloodpact.Node.as_external(counter)?)
+    }
+
+    fn async_sum(n: i32) -> bloodpact.Value fails { bloodpact.Error } {
+        bloodpact.Node.spawn_async_i64("bloodpact.asyncSum", 0, n.to_i64())?
+    }
+
+    fn add_i32(a: i32, b: i32) -> i32 { a + b }
+
+    fn sum_async(values: Vec<u32>, scale: Option<u32>) -> f64 {
+        let total: u32 = 0
+        for v in values { total += v }
+        total.to_f64() * (scale ?? 1).to_f64()
+    }
+
+    fn echo_async(value: Scalars, shape: Shape, bytes: Vec<u8>) -> Echoed {
+        Echoed { value, shape: shape.clone(), bytes: bytes.clone() }
+    }
+
+    fn fail_async(kind: str) fails { Rejected, Broken, bloodpact.Error } {
+        match kind {
+            "rejected" => fail Rejected { message: "not allowed", code: 7 }
+            "busy" => fail Broken.Busy { retry_after: 30 }
+            "type" => fail bloodpact.Error.type_error("wrong kind")
+            _ => fail bloodpact.Error.message("a\0b")
+        }
+    }
+
+    fn node_async() fails { bloodpact.Error } { let _ = bloodpact.Node.object()? }
+
+    fn spin_async(ms: u32) {
+        let end = std.perf.now_ns() + ms.to_u64() * 1_000_000
+        while std.perf.now_ns() < end {}
+    }
+
+    fn echo_scalars(value: Scalars) -> Scalars { value }
+    fn echo_shape(value: Shape) -> Shape { value.clone() }
+    fn echo_nested(value: Nested) -> Nested { value.clone() }
+
+    fn fail_with(kind: str) fails { Rejected, Broken } {
+        match kind {
+            "rejected" => fail Rejected { message: "not allowed", code: 7 }
+            "busy" => fail Broken.Busy { retry_after: 30 }
+            _ => fail Broken.Offline
+        }
+    }
 }
 
 @c_fn("bloodpact_async_i64_exec")
@@ -159,57 +218,10 @@ pub fn async_complete(env: u64, status: i32, data: u64) {
 
 @c_fn("bloodpact_dispatch")
 pub fn dispatch(env: u64, info: u64) -> u64 {
-    provide { bloodpact.sys.Napi, bloodpact.Live(env, info) } {
-        bloodpact.finish(env, try {
-            match bloodpact.dispatch_id(env, info)? {
-                0 => ping()?
-                1 => parse_manifest()?
-                2 => scan_exports()?
-                3 => generate_esm_wrapper()?
-                4 => generate_dts()?
-                5 => add_i64()?
-                6 => add_f64()?
-                7 => negate_bool()?
-                8 => reverse_buffer()?
-                9 => fail_with_error()?
-                10 => counter_new()?
-                11 => counter_add()?
-                12 => counter_drop()?
-                13 => async_sum()?
-                14 => generate_platform_loader()?
-                15 => generate_platform_pkg_json()?
-                16 => generate_ci_yml()?
-                17 => generate_release_yml()?
-                id => fail bloodpact.Error.message("Unknown export id: $id")
-            }
-        })
-    }
+    provide { bloodpact.sys.Napi, bloodpact.Live(env, info), Core.Live } { Core.Node.dispatch(env, info) }
 }
 
 @export("napi_register_module_v1")
 pub fn napi_register_module_v1(env: u64, exports: u64) -> u64 {
-    provide { bloodpact.sys.Napi } {
-        bloodpact.init(env, exports) { m =>
-            try {
-                m.export_fn("ping", 0)?
-                m.export_fn("parseManifest", 1)?
-                m.export_fn("scanExports", 2)?
-                m.export_fn("generateEsmWrapper", 3)?
-                m.export_fn("generateDts", 4)?
-                m.export_fn("addI64", 5)?
-                m.export_fn("addF64", 6)?
-                m.export_fn("negateBool", 7)?
-                m.export_fn("reverseBuffer", 8)?
-                m.export_fn("failWithError", 9)?
-                m.export_fn("counterNew", 10)?
-                m.export_fn("counterAdd", 11)?
-                m.export_fn("counterDrop", 12)?
-                m.export_fn("asyncSum", 13)?
-                m.export_fn("generatePlatformLoader", 14)?
-                m.export_fn("generatePlatformPkgJson", 15)?
-                m.export_fn("generateCiYml", 16)?
-                m.export_fn("generateReleaseYml", 17)?
-            }
-        }
-    }
+    provide { bloodpact.sys.Napi } { Core.Node.register(env, exports) }
 }
