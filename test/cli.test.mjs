@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,6 +45,25 @@ describe("bloodpact CLI end-to-end", () => {
       const [, oldest] = /needs Blood (\S+) or newer, but '.*' is 0\.0\.23/.exec(res.stderr);
       const ci = readFileSync(join(ROOT, ".github", "workflows", "ci.yml"), "utf8");
       assert.ok(ci.includes(`blood: "${oldest}"`), `CI does not test Blood ${oldest}`);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a library from another release line", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bloodpact-library-"));
+    try {
+      // Nothing is downloaded or compiled: this Blood only prints its version.
+      const fake = join(tmp, "blood");
+      writeFileSync(fake, "#!/bin/sh\n[ \"$1\" = --version ] && echo 'blood 99.0.0'\n[ \"$1\" != map ]\n", { mode: 0o755 });
+      writeFileSync(join(tmp, "package.blood"), 'Package {\n    name: "demo"\n}\n');
+      const build = (tag) => {
+        writeFileSync(join(tmp, "package.lock"), `LockedDep {\n  name: "bloodpact"\n  ref: "refs/tags/${tag}"\n}\n`);
+        return spawnSync(process.execPath, [CLI, "build"], { cwd: tmp, encoding: "utf8", env: { ...process.env, BLOOD_BIN: fake } }).stderr;
+      };
+      const { version } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+      assert.match(build("v0.1.0"), /package\.lock has library v0\.1\.0\. Set the tag in package\.blood/);
+      assert.doesNotMatch(build(`v${version}`), /package\.lock has library/);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -110,6 +129,84 @@ describe("bloodpact CLI end-to-end", () => {
     }
   });
 
+  it("releases a package that loads when installed", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bloodpact-release-"));
+    const [dir, checkout, user] = ["demo", "checkout", "user"].map((name) => join(tmp, name));
+    const target = process.platform === "darwin" ? "darwin-arm64" : `linux-${process.arch}-gnu`;
+    const run = (cwd, command, ...args) => {
+      const res = spawnSync(command, args, { cwd, encoding: "utf8" });
+      assert.equal(res.status, 0, res.stdout + res.stderr);
+      return res.stdout;
+    };
+    try {
+      runIn(ROOT, CLI, "new", dir, "--local", join(ROOT, "pkg", "bloodpact"));
+      const config = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ ...config, bloodpact: { targets: [target] } }));
+      run(dir, "git", "init", "-q");
+      assert.match(runIn(dir, CLI, "init-ci"), /note: npm needs `repository`/);
+      run(dir, "git", "remote", "add", "origin", "git@github.com:acme/demo.git");
+      runIn(dir, CLI, "init-ci");
+      runIn(dir, CLI, "build", "--target-name");
+
+      // The publish job starts from what git tracks.
+      run(dir, "git", "add", "-A");
+      run(dir, "git", "checkout-index", "-a", `--prefix=${checkout}/`);
+      assert.ok(!existsSync(join(checkout, "index.mjs")));
+      const prepublish = () =>
+        spawnSync(process.execPath, [CLI, "prepublish", "--artifacts", "artifacts"], { cwd: checkout, encoding: "utf8" });
+      assert.match(prepublish().stderr, /index\.mjs and index\.d\.mts not found/);
+
+      // It also gets the files that the build job uploads, in one directory per target.
+      const workflow = readFileSync(join(dir, ".github", "workflows", "release.yml"), "utf8");
+      assert.doesNotMatch(workflow, /merge-multiple/);
+      assert.deepEqual([...workflow.matchAll(/target: (\S+)\n/g)].map((m) => m[1]), [target]);
+      const [, paths] = /upload-artifact@[^]*?path: \|\n((?: {12}\S.*\n)+)/.exec(workflow);
+      const artifacts = join(checkout, "artifacts", `addon-${target}`);
+      mkdirSync(artifacts, { recursive: true });
+      for (const path of paths.trim().split(/\s*\n\s*/)) {
+        const file = path.replace("${{ matrix.target }}", target);
+        cpSync(join(dir, file), join(artifacts, file));
+      }
+
+      const manifest = join(checkout, "package.json");
+      const original = readFileSync(manifest, "utf8");
+      writeFileSync(manifest, JSON.stringify({ ...JSON.parse(original), files: ["index.mjs"] }));
+      assert.match(prepublish().stderr, /npm would leave out index\.d\.mts\. Add it to "files"/);
+      writeFileSync(manifest, original);
+
+      const loader = join(artifacts, "index.mjs");
+      const platformLoader = readFileSync(loader, "utf8");
+      writeFileSync(loader, core.generateEsmWrapper("./demo.node", ["greet"]));
+      assert.match(prepublish().stderr, /index\.mjs does not load the 'demo-<target>' packages/);
+      writeFileSync(loader, platformLoader);
+
+      const binary = `demo.${target}.node`;
+      renameSync(join(artifacts, binary), join(tmp, binary));
+      assert.ok(prepublish().stderr.includes(`${binary} not found`));
+      assert.equal(readFileSync(manifest, "utf8"), original);
+      renameSync(join(tmp, binary), join(artifacts, binary));
+
+      const res = prepublish();
+      assert.equal(res.status, 0, res.stderr);
+
+      for (const path of [manifest, join(checkout, "npm", target, "package.json")]) {
+        assert.equal(JSON.parse(readFileSync(path, "utf8")).repository.url, "git+https://github.com/acme/demo.git");
+      }
+
+      for (const [name, source] of [["demo", checkout], [`demo-${target}`, join(checkout, "npm", target)]]) {
+        const installed = join(user, "node_modules", name);
+        mkdirSync(installed, { recursive: true });
+        run(source, "npm", "pack", "--pack-destination", user);
+        run(user, "tar", "xzf", `${name}-0.1.0.tgz`, "-C", installed, "--strip-components=1");
+      }
+      assert.ok(existsSync(join(user, "node_modules", "demo", "index.d.mts")));
+      const script = 'import { greet } from "demo"; console.log(greet("npm"));';
+      assert.equal(runIn(user, "--input-type=module", "-e", script), "Hello from Blood, npm!\n");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("builds target-named binary, runs prepublish, and generates CI workflows", () => {
     const tmp = mkdtempSync(join(tmpdir(), "bloodpact-dist-"));
     const demoDir = join(tmp, "dist-addon");
@@ -129,6 +226,11 @@ describe("bloodpact CLI end-to-end", () => {
       const r3 = spawnSync(process.execPath, [cli, "test"], { cwd: demoDir, encoding: "utf8" });
       assert.equal(r3.status, 0, r3.stderr);
 
+      const currentTarget =
+        process.platform === "darwin" ? "darwin-arm64" : `linux-${process.arch}-gnu`;
+      for (const target of ["darwin-arm64", "linux-x64-gnu", "linux-arm64-gnu"]) {
+        if (target !== currentTarget) writeFileSync(join(demoDir, `dist_addon.${target}.node`), "stand-in");
+      }
       const r4 = spawnSync(process.execPath, [cli, "prepublish"], { cwd: demoDir, encoding: "utf8" });
       assert.equal(r4.status, 0, r4.stderr);
 
@@ -137,8 +239,6 @@ describe("bloodpact CLI end-to-end", () => {
       assert.equal(rootPkg.optionalDependencies["dist-addon-linux-x64-gnu"], "0.1.0");
       assert.equal(rootPkg.optionalDependencies["dist-addon-linux-arm64-gnu"], "0.1.0");
 
-      const currentTarget =
-        process.platform === "darwin" ? "darwin-arm64" : `linux-${process.arch}-gnu`;
       assert.ok(existsSync(join(demoDir, "npm", currentTarget, `dist_addon.${currentTarget}.node`)));
       assert.ok(existsSync(join(demoDir, "npm", currentTarget, "package.json")));
 

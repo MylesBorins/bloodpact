@@ -54,6 +54,21 @@ function ensurePackages(cwd) {
   run(findBloodBin(), ["pkg", locked ? "fetch" : "lock"], cwd);
 }
 
+/** Refuses to build with a library from another release line, since the CLI generates code that calls it. */
+function checkLibraryVersion(cwd, core) {
+  const lock = join(cwd, "package.lock");
+  const tag = existsSync(lock) ? core.lockedTag(readFileSync(lock, "utf8"), "bloodpact") : null;
+  const library = /^v(\d+\.\d+\.\d+)/.exec(tag ?? "")?.[1];
+  if (!library) return; // A local copy or a branch.
+  // As with npm's `^`, a minor release can break while the major version is 0.
+  const line = (version) => version.split(".").slice(0, version.startsWith("0.") ? 2 : 1).join(".");
+  if (line(library) !== line(CLI_VERSION)) {
+    throw new Error(
+      `The bloodpact CLI is ${CLI_VERSION}, but package.lock has library ${tag}. Set the tag in package.blood to "v${CLI_VERSION}" and run 'blood pkg update', or run 'npm install -D bloodpact@${library}'`,
+    );
+  }
+}
+
 /** Layers for the host services whose layer is not named `Live`, or needs another. */
 const HOST_LAYERS = {
   "bloodpact.Node": ["bloodpact.Live(env)"],
@@ -285,6 +300,8 @@ async function loadCore() {
 }
 
 const DEFAULT_TARGETS = ["darwin-arm64", "linux-x64-gnu", "linux-arm64-gnu"];
+/** What `build` writes next to the addon. The root npm package must contain them. */
+const LOADER_FILES = ["index.mjs", "index.d.mts"];
 
 function currentTriple() {
   const { platform: os, arch } = process;
@@ -401,6 +418,7 @@ test "greets by name" {
         type: "module",
         main: "./index.mjs",
         types: "./index.d.mts",
+        files: LOADER_FILES,
         scripts: {
           build: "bloodpact build",
           check: "bloodpact check",
@@ -463,6 +481,7 @@ async function cmdBuild(argv) {
   const outPath = resolve(cwd, flags.out ?? defaultOut);
   withBuildLock(cwd, () => {
     ensurePackages(cwd);
+    checkLibraryVersion(cwd, core);
     compileAddon({ cwd, pkgName, outPath, dev: flags.dev });
   });
   console.log(`ok: built ${relative(cwd, outPath) || outPath}`);
@@ -478,6 +497,36 @@ async function cmdBuild(argv) {
   writeFileSync(join(outDir, "index.mjs"), loader);
   writeFileSync(join(outDir, "index.d.mts"), dts);
   console.log(`ok: generated index.mjs and index.d.mts (${exports.length} exports)`);
+}
+
+/** Copies the files that `build` generated from the release artifacts, and checks that npm will publish them. */
+function prepareLoader({ cwd, artifactsDir, targets, pkgPrefix }) {
+  if (artifactsDir) {
+    const dirs = [artifactsDir, ...targets.map((triple) => join(artifactsDir, `addon-${triple}`))];
+    for (const file of LOADER_FILES) {
+      const found = dirs.map((dir) => join(dir, file)).find((path) => existsSync(path));
+      if (found) copyFileSync(found, join(cwd, file));
+    }
+  }
+  const missing = LOADER_FILES.filter((file) => !existsSync(join(cwd, file)));
+  if (missing.length > 0) {
+    throw new Error(
+      `${missing.join(" and ")} not found. Run 'bloodpact build --target-name' first. In CI, run 'bloodpact init-ci' to update release.yml`,
+    );
+  }
+  // A plain `build` writes a loader for the local addon only.
+  if (!readFileSync(join(cwd, "index.mjs"), "utf8").includes(`\`${pkgPrefix}-\${triple}\``)) {
+    throw new Error(`index.mjs does not load the '${pkgPrefix}-<target>' packages. Run 'bloodpact build --target-name'`);
+  }
+
+  const res = spawnSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd, encoding: "utf8" });
+  if (res.status !== 0) throw new Error(`npm pack failed: ${res.stderr || res.error?.message}`);
+  const [pack] = Object.values(JSON.parse(res.stdout));
+  const packed = new Set(pack.files.map((file) => file.path));
+  const left = LOADER_FILES.filter((file) => !packed.has(file));
+  if (left.length > 0) {
+    throw new Error(`npm would leave out ${left.join(" and ")}. Add ${left.length > 1 ? "them" : "it"} to "files" in package.json`);
+  }
 }
 
 async function cmdPrepublish(argv) {
@@ -499,16 +548,28 @@ async function cmdPrepublish(argv) {
   const pkgPrefix = pkgJson.bloodpact?.packagePrefix ?? pkgJson.name;
   const targets = pkgJson.bloodpact?.targets ?? DEFAULT_TARGETS;
   const version = pkgJson.version;
-  const license = pkgJson.license ?? "Apache-2.0";
+  const license = pkgJson.license ?? "";
   const repoUrl = typeof pkgJson.repository === "string" ? pkgJson.repository : (pkgJson.repository?.url ?? "");
   const artifactsDir = flags.artifacts ? resolve(cwd, flags.artifacts) : null;
 
-  const optDeps = { ...(pkgJson.optionalDependencies ?? {}) };
-  let copiedCount = 0;
+  prepareLoader({ cwd, artifactsDir, targets, pkgPrefix });
 
-  for (const triple of targets) {
+  const optDeps = { ...(pkgJson.optionalDependencies ?? {}) };
+  const binaries = targets.map((triple) => {
+    const file = `${binaryName}.${triple}.node`;
+    const candidates = [
+      ...(artifactsDir ? [join(artifactsDir, file), join(artifactsDir, `addon-${triple}`, file)] : []),
+      join(cwd, file),
+    ];
+    return { triple, file, path: candidates.find((path) => existsSync(path)) };
+  });
+  const missing = binaries.filter((binary) => !binary.path).map((binary) => binary.file);
+  if (missing.length > 0) {
+    throw new Error(`${missing.join(", ")} not found. Build every target, or remove it from "bloodpact.targets" in package.json`);
+  }
+
+  for (const { triple, file: binaryFile, path } of binaries) {
     const targetPkgName = `${pkgPrefix}-${triple}`;
-    const binaryFile = `${binaryName}.${triple}.node`;
     const targetDir = join(cwd, "npm", triple);
     mkdirSync(targetDir, { recursive: true });
 
@@ -520,22 +581,13 @@ async function cmdPrepublish(argv) {
       copyFileSync(licensePath, join(targetDir, "LICENSE"));
     }
 
-    const candidates = [
-      ...(artifactsDir ? [join(artifactsDir, binaryFile), join(artifactsDir, `addon-${triple}`, binaryFile)] : []),
-      join(cwd, binaryFile),
-    ];
-    const found = candidates.find((p) => existsSync(p));
-    if (found) {
-      copyFileSync(found, join(targetDir, binaryFile));
-      copiedCount++;
-    }
-
+    copyFileSync(path, join(targetDir, binaryFile));
     optDeps[targetPkgName] = version;
   }
 
   pkgJson.optionalDependencies = optDeps;
   writeFileSync(pkgJsonPath, `${JSON.stringify(pkgJson, null, 2)}\n`);
-  console.log(`ok: prepared ${targets.length} platform package(s) in npm/ (${copiedCount} binary artifact(s) copied)`);
+  console.log(`ok: prepared ${targets.length} platform package(s) in npm/`);
   console.log("note: optionalDependencies were stamped into package.json for publish; do not commit this change to git.");
 }
 
@@ -560,7 +612,7 @@ async function cmdBootstrapNpm(argv) {
   binaryName = binaryName || pkgJson.name.replace(/^@[^/]+\//, "");
   const pkgPrefix = pkgJson.bloodpact?.packagePrefix ?? pkgJson.name;
   const targets = pkgJson.bloodpact?.targets ?? DEFAULT_TARGETS;
-  const license = pkgJson.license ?? "Apache-2.0";
+  const license = pkgJson.license ?? "";
   const repoUrl = typeof pkgJson.repository === "string" ? pkgJson.repository : (pkgJson.repository?.url ?? "");
 
   const bootstrapVersion = "0.0.0-bootstrap";
@@ -627,7 +679,7 @@ async function cmdBootstrapNpm(argv) {
         name: pkgJson.name,
         version: bootstrapVersion,
         description: pkgJson.description ?? "",
-        license,
+        ...(license ? { license } : {}),
         files: [],
         ...(repoUrl ? { repository: { type: "git", url: repoUrl } } : {}),
       };
@@ -648,6 +700,20 @@ async function cmdBootstrapNpm(argv) {
   }
 }
 
+/** Fills in `repository` from the Git remote, since npm checks it against the repository that publishes. */
+function setRepository(cwd, pkgJson) {
+  if (pkgJson.repository) return;
+  const remote = spawnSync("git", ["remote", "get-url", "origin"], { cwd, encoding: "utf8" });
+  const [, repo] = /(?:^|[@/])github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?\/?\s*$/.exec(remote.stdout ?? "") ?? [];
+  if (!repo) {
+    console.log("note: npm needs `repository` in package.json to publish from GitHub. Add it, or add a GitHub remote named 'origin' and run this again.");
+    return;
+  }
+  pkgJson.repository = { type: "git", url: `git+https://github.com/${repo}.git` };
+  writeFileSync(join(cwd, "package.json"), `${JSON.stringify(pkgJson, null, 2)}\n`);
+  console.log(`ok: set repository in package.json to ${repo}`);
+}
+
 async function cmdInitCi(argv) {
   const cwd = process.cwd();
   const flags = parseFlags(argv);
@@ -659,16 +725,18 @@ async function cmdInitCi(argv) {
     binaryName = core.parseManifest(readFileSync(join(cwd, "package.blood"), "utf8")).name;
   }
   binaryName = binaryName || "addon";
+  const targets = pkgJson?.bloodpact?.targets ?? DEFAULT_TARGETS;
 
   findBloodBin(); // Sets `bloodVersion`.
   const wfDir = join(cwd, ".github", "workflows");
   mkdirSync(wfDir, { recursive: true });
-  writeFileSync(join(wfDir, "ci.yml"), core.generateCiYml(bloodVersion));
+  writeFileSync(join(wfDir, "ci.yml"), core.generateCiYml(targets, bloodVersion));
   console.log("ok: wrote .github/workflows/ci.yml");
 
   if (!flags.ciOnly) {
-    writeFileSync(join(wfDir, "release.yml"), core.generateReleaseYml(binaryName, bloodVersion));
+    writeFileSync(join(wfDir, "release.yml"), core.generateReleaseYml(binaryName, targets, bloodVersion));
     console.log("ok: wrote .github/workflows/release.yml");
+    if (pkgJson) setRepository(cwd, pkgJson);
   }
 }
 
