@@ -151,6 +151,9 @@ describe("exported functions", () => {
     assert.deepEqual(caught("offline"), {
       name: "BloodError", code: "offline", type: "types.Broken", message: "The service is offline.", value: "offline",
     });
+    assert.throws(() => types.save(), {
+      name: "BloodError", code: "diskFull", message: "The disk is full, so nothing was saved (free: 3)", value: { free: 3 },
+    });
   });
 
   it("throws when Blood code crashes, and keeps working", () => {

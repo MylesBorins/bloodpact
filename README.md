@@ -129,7 +129,7 @@ try {
 }
 ```
 
-The message is the failure's `message` field if it has one, or else the variant's doc comment or name with its fields. `index.d.mts` exports a matching `BloodError` type. `fails { bloodpact.Error }` throws a plain `Error` or `TypeError` instead.
+The message is the failure's `message` field if it has one, or else its doc comment or name, followed by its fields. `index.d.mts` exports a matching `BloodError` type. `fails { bloodpact.Error }` throws a plain `Error` or `TypeError` instead.
 
 If Blood code crashes, for example on integer overflow, the call throws an `Error` with `code: "ERR_BLOOD_TRAP"` and the source location.
 
@@ -152,7 +152,7 @@ Arguments are copied before the call returns, and bad arguments, declared failur
 
 ## Services
 
-An exported function can declare `needs`. The build provides the host for `std.sys` services, and for any other service `S` it provides the layer in its `default` clause, or else `S.Live`. Layers are created for each call.
+An exported function can declare `needs`. The build provides the host for `std.sys` services, and for any other service `S` it provides the layer in its `default` clause, or else `S.Live`. To choose another layer, leave `S` out of `needs` and use `provide` inside the function. Layers are created for each call.
 
 ```blood
 pub service Config { fn home() -> Option<str> }

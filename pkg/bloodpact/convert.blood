@@ -28,7 +28,7 @@ priv fn describe(text: str, value: Js) -> str {
             }
         }
     }
-    if parts.is_empty() { text.clone() } else { "$text (${std.text.join(parts, ", ")})" }
+    if parts.is_empty() { text.clone() } else { "${std.text.strip_suffix(text, ".") ?? text} (${std.text.join(parts, ", ")})" }
 }
 
 /// Reads and checks the call's arguments against `params`, in order.
