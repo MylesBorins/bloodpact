@@ -49,7 +49,17 @@ describe("bloodpact self-hosted core addon", () => {
     assert.deepEqual(linPkg.cpu, ["x64"]);
     assert.deepEqual(linPkg.libc, ["glibc"]);
 
-    assert.match(core.generateCiYml(), /ubuntu-24\.04-arm/);
-    assert.match(core.generateReleaseYml("demo"), /npx bloodpact prepublish --artifacts artifacts/);
+    assert.equal(macPkg.license, "MIT");
+    const unlicensed = core.generatePlatformPkgJson({
+      pkgName: "demo-darwin-arm64", version: "1.2.3", binaryFile: "demo.node", triple: "darwin-arm64", license: "", repoUrl: "",
+    });
+    assert.ok(!("license" in JSON.parse(unlicensed)));
+
+    assert.match(core.generateCiYml(["linux-arm64-gnu", "darwin-arm64"]), /os: \[ubuntu-24\.04-arm, macos-15\]\n/);
+    const release = core.generateReleaseYml("demo", ["linux-arm64-gnu"]);
+    assert.match(release, /include:\n +- os: ubuntu-24\.04-arm\n +target: linux-arm64-gnu\n\n/);
+    assert.match(release, /npx bloodpact prepublish --artifacts artifacts/);
+    assert.throws(() => core.generateReleaseYml("demo", ["win32-x64"]), /Unsupported target triple 'win32-x64'/);
+    assert.throws(() => core.generateCiYml([]), /targets. in package\.json is empty/);
   });
 });

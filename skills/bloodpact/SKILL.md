@@ -81,11 +81,12 @@ npx bloodpact test
      "targets": ["darwin-arm64", "linux-x64-gnu", "linux-arm64-gnu"]
    }
    ```
-2. Generate 3-platform GitHub Actions workflows (`ci.yml` and `release.yml`):
+   Keep `index.mjs` and `index.d.mts` in `files`. Git ignores them, so npm can leave them out otherwise. If you change `targets`, run `npx bloodpact init-ci` again.
+2. Generate GitHub Actions workflows (`ci.yml` and `release.yml`) for those targets:
    ```bash
    npx bloodpact init-ci
    ```
-   The workflows pin the installed Blood version, because `package.lock` ties packages from Blood to it. To upgrade, install the new version, then run `blood pkg update` and `npx bloodpact init-ci` again.
+   The workflows pin the installed Blood version, because `package.lock` ties packages from Blood to it. To upgrade, install the new version, then run `blood pkg update` and `npx bloodpact init-ci` again. It also sets `repository` in `package.json` from the `origin` remote if it is missing, because npm checks it when publishing from GitHub.
 3. Reserve the root and platform packages on npm once (checks ownership, publishes root first as `0.0.0-bootstrap --tag bootstrap`, prints OIDC access URLs):
    ```bash
    npx bloodpact bootstrap-npm
@@ -98,6 +99,7 @@ npx bloodpact test
 
 ## Pitfalls
 
+- **Upgrade the CLI and library together.** Run `npm install -D bloodpact@latest`, set the same version in the `tag` of the `bloodpact` dependency in `package.blood`, then run `blood pkg update`. `bloodpact build` stops if the two are from different release lines.
 - **Do not commit `optionalDependencies` stamped by `bloodpact prepublish`.** `prepublish` runs in the CI `publish` job right before `npm publish`; committing unpublished platform package versions breaks `npm ci`.
 - **Use a distinct Blood package name if wrapping a first-party Blood library.** For example, when wrapping `image`, name the Blood package `image_blood` in `package.blood` (with `bloodpact.binaryName: "image_blood"`) to avoid colliding with the `image` namespace.
 - **Do not commit `bloodpact_entry.blood`.** `bloodpact build` writes it next to `lib.blood` and removes it afterwards. Only a build that is killed outright can leave it behind; the next build replaces it.

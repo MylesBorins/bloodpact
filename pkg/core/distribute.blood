@@ -80,6 +80,15 @@ pub fn generate_platform_pkg_json(spec: PlatformPkgSpec) -> str fails { bloodpac
     out.push("  \"name\": \"${spec.pkg_name}\",\n")
     out.push("  \"version\": \"${spec.version}\",\n")
     out.push("  \"description\": \"Prebuilt ${spec.triple} binary for ${spec.pkg_name}\",\n")
+    if !spec.license.is_empty() {
+        out.push("  \"license\": \"${spec.license}\",\n")
+    }
+    if !spec.repo_url.is_empty() {
+        out.push("  \"repository\": {\n")
+        out.push("    \"type\": \"git\",\n")
+        out.push("    \"url\": \"${spec.repo_url}\"\n")
+        out.push("  },\n")
+    }
     out.push("  \"type\": \"module\",\n")
     out.push("  \"main\": \"./${spec.binary_file}\",\n")
     out.push("  \"files\": [\n")
@@ -88,23 +97,33 @@ pub fn generate_platform_pkg_json(spec: PlatformPkgSpec) -> str fails { bloodpac
     out.push("  \"os\": [\n")
     out.push("    \"$os_val\"\n")
     out.push("  ],\n")
-    out.push("  \"cpu\": [\n")
-    out.push("    \"$cpu_val\"\n")
-    out.push("  ],\n")
     if !libc_val.is_empty() {
         out.push("  \"libc\": [\n")
         out.push("    \"$libc_val\"\n")
         out.push("  ],\n")
     }
-    if !spec.repo_url.is_empty() {
-        out.push("  \"repository\": {\n")
-        out.push("    \"type\": \"git\",\n")
-        out.push("    \"url\": \"${spec.repo_url}\"\n")
-        out.push("  },\n")
-    }
-    out.push("  \"license\": \"${spec.license}\"\n")
+    out.push("  \"cpu\": [\n")
+    out.push("    \"$cpu_val\"\n")
+    out.push("  ]\n")
     out.push("}\n")
     out
+}
+
+/// The GitHub Actions runner that builds each target.
+priv fn runners_for(targets: Vec<str>) -> Vec<str> fails { bloodpact.Error } {
+    if targets.is_empty() {
+        fail bloodpact.Error.type_error("`bloodpact.targets` in package.json is empty")
+    }
+    let runners: Vec<str> = []
+    for target in targets {
+        runners.push(match target {
+            "darwin-arm64" => "macos-15",
+            "linux-x64-gnu" => "ubuntu-24.04",
+            "linux-arm64-gnu" => "ubuntu-24.04-arm",
+            _ => fail bloodpact.Error.type_error("Unsupported target triple '$target' (expected darwin-arm64|linux-x64-gnu|linux-arm64-gnu)"),
+        })
+    }
+    runners
 }
 
 /// Pins the Blood version for every job, since `package.lock` ties Blood's own packages to it.
@@ -115,10 +134,11 @@ priv fn push_blood_version(mut out: str, blood_version: Option<str>) {
     }
 }
 
-/// Generates a 3-platform `.github/workflows/ci.yml` for a bloodpact addon repository.
+/// Generates `.github/workflows/ci.yml` for a bloodpact addon, which tests every target.
 /// Without `blood_version`, it installs the latest Blood.
 @derive(bloodpact.Export)
-pub fn generate_ci_yml(blood_version: Option<str>) -> str {
+pub fn generate_ci_yml(targets: Vec<str>, blood_version: Option<str>) -> str fails { bloodpact.Error } {
+    let runners = std.text.join(runners_for(targets)?, ", ")
     let out = "name: CI\n\n"
     out.push("on:\n")
     out.push("  push:\n")
@@ -131,7 +151,7 @@ pub fn generate_ci_yml(blood_version: Option<str>) -> str {
     out.push("    strategy:\n")
     out.push("      fail-fast: false\n")
     out.push("      matrix:\n")
-    out.push("        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]\n")
+    out.push("        os: [$runners]\n")
     out.push("        node: [\"22\", \"24\", \"26\"]\n\n")
     out.push("    runs-on: $${{ matrix.os }}\n\n")
     out.push("    steps:\n")
@@ -164,7 +184,8 @@ pub fn generate_ci_yml(blood_version: Option<str>) -> str {
 /// Generates a tag-triggered `.github/workflows/release.yml` using npm OIDC Trusted Publishing
 /// and per-platform `optionalDependencies` packages.
 @derive(bloodpact.Export)
-pub fn generate_release_yml(binary_name: str, blood_version: Option<str>) -> str {
+pub fn generate_release_yml(binary_name: str, targets: Vec<str>, blood_version: Option<str>) -> str fails { bloodpact.Error } {
+    let runners = runners_for(targets)?
     let out = "name: Release\n\n"
     out.push("on:\n")
     out.push("  push:\n")
@@ -180,12 +201,11 @@ pub fn generate_release_yml(binary_name: str, blood_version: Option<str>) -> str
     out.push("      fail-fast: false\n")
     out.push("      matrix:\n")
     out.push("        include:\n")
-    out.push("          - os: macos-15\n")
-    out.push("            target: darwin-arm64\n")
-    out.push("          - os: ubuntu-24.04\n")
-    out.push("            target: linux-x64-gnu\n")
-    out.push("          - os: ubuntu-24.04-arm\n")
-    out.push("            target: linux-arm64-gnu\n\n")
+    for i in 0..targets.len() {
+        out.push("          - os: ${runners[i]}\n")
+        out.push("            target: ${targets[i]}\n")
+    }
+    out.push("\n")
     out.push("    runs-on: $${{ matrix.os }}\n\n")
     out.push("    steps:\n")
     out.push("      - uses: actions/checkout@v7\n\n")
@@ -210,7 +230,10 @@ pub fn generate_release_yml(binary_name: str, blood_version: Option<str>) -> str
     out.push("      - uses: actions/upload-artifact@v7\n")
     out.push("        with:\n")
     out.push("          name: addon-$${{ matrix.target }}\n")
-    out.push("          path: $binary_name.$${{ matrix.target }}.node\n\n")
+    out.push("          path: |\n")
+    out.push("            $binary_name.$${{ matrix.target }}.node\n")
+    out.push("            index.mjs\n")
+    out.push("            index.d.mts\n\n")
     out.push("  publish:\n")
     out.push("    needs: build\n")
     out.push("    runs-on: ubuntu-24.04\n")
@@ -229,8 +252,7 @@ pub fn generate_release_yml(binary_name: str, blood_version: Option<str>) -> str
     out.push("        run: npm ci\n\n")
     out.push("      - uses: actions/download-artifact@v8\n")
     out.push("        with:\n")
-    out.push("          path: artifacts\n")
-    out.push("          merge-multiple: true\n\n")
+    out.push("          path: artifacts\n\n")
     out.push("      - name: Prepare platform packages\n")
     out.push("        run: npx bloodpact prepublish --artifacts artifacts\n\n")
     out.push("      - name: Publish platform packages (OIDC)\n")
@@ -284,13 +306,13 @@ test "generates platform package.json for darwin and linux" {
 }
 
 test "generates CI and Release workflows" {
-    let ci = generate_ci_yml(.None)
+    let targets: Vec<str> = ["darwin-arm64", "linux-x64-gnu", "linux-arm64-gnu"]
+    let ci = generate_ci_yml(targets, .None)?
     assert !ci.contains("BLOOD_VERSION")
-    assert generate_ci_yml(.Some("1.2.3")).contains("\nenv:\n  BLOOD_VERSION: \"1.2.3\"")
-    assert ci.contains("macos-15")
-    assert ci.contains("ubuntu-24.04-arm")
+    assert generate_ci_yml(targets, .Some("1.2.3"))?.contains("\nenv:\n  BLOOD_VERSION: \"1.2.3\"")
+    assert ci.contains("os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]\n")
     assert ci.contains("node: [\"22\", \"24\", \"26\"]") && ci.contains("node-version: $${{ matrix.node }}")
-    let rel = generate_release_yml("fullbleed", .Some("1.2.3"))
+    let rel = generate_release_yml("fullbleed", targets, .Some("1.2.3"))?
     assert rel.contains("\nenv:\n  BLOOD_VERSION: \"1.2.3\"")
     assert rel.contains("npx bloodpact prepublish --artifacts artifacts")
     assert rel.contains("fullbleed.$${{ matrix.target }}.node")

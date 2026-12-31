@@ -173,9 +173,9 @@ To work with JavaScript values directly, take and return `bloodpact.Value` and d
 |---|---|
 | `bloodpact new <dir> [--name PKG] [--local PATH]` | Scaffold a standalone Blood + Node addon project |
 | `bloodpact build [--dev \| --release] [--pkg NAME] [--out PATH] [--target-name]` | Compile a Blood package into a `.node` addon with its `index.mjs` and `index.d.mts` |
-| `bloodpact init-ci [--ci-only]` | Generate 3-platform `.github/workflows/ci.yml` and `release.yml` (npm OIDC Trusted Publishing), pinned to the installed Blood version |
+| `bloodpact init-ci [--ci-only]` | Generate `.github/workflows/ci.yml` and `release.yml` (npm OIDC Trusted Publishing) for `bloodpact.targets` in `package.json`, or all three platforms, pinned to the installed Blood version |
 | `bloodpact bootstrap-npm [--dry-run]` | Check ownership and publish initial `0.0.0-bootstrap` packages so npm OIDC can be configured |
-| `bloodpact prepublish [--artifacts DIR]` | Generate `npm/<triple>/package.json`, copy built `.node` binaries, and stamp `optionalDependencies` |
+| `bloodpact prepublish [--artifacts DIR]` | Generate `npm/<triple>/package.json`, copy built `.node` binaries, `index.mjs` and `index.d.mts`, and stamp `optionalDependencies` |
 | `bloodpact check` | Run `blood check` |
 | `bloodpact test` | Run pure Blood unit tests (`blood test --engine vm`) and Node tests (`node --test`) |
 | `bloodpact clean` | Remove `.bloodpact/` build artifacts |
@@ -192,9 +192,20 @@ To ship prebuilt `.node` binaries via `optionalDependencies` so end users never 
      "targets": ["darwin-arm64", "linux-x64-gnu", "linux-arm64-gnu"]
    }
    ```
-2. Run `npx bloodpact init-ci` to generate `.github/workflows/ci.yml` and `release.yml`. They install the Blood version you have now, because `package.lock` ties packages from Blood to it. To upgrade, install the new version, then run `blood pkg update` and `npx bloodpact init-ci` again.
+   Keep `index.mjs` and `index.d.mts` in `files`. Git ignores them, so npm can leave them out otherwise. If you change `targets`, run `npx bloodpact init-ci` again.
+2. Run `npx bloodpact init-ci` to generate `.github/workflows/ci.yml` and `release.yml`. They install the Blood version you have now, because `package.lock` ties packages from Blood to it. To upgrade, install the new version, then run `blood pkg update` and `npx bloodpact init-ci` again. It also sets `repository` in `package.json` from the `origin` remote if it is missing, because npm checks it when publishing from GitHub.
 3. Run `npx bloodpact bootstrap-npm` once to publish `0.0.0-bootstrap` placeholders (root first, then platform packages), and enable npm Trusted Publishing (`release.yml`) at each printed URL.
-4. Release with `npm version minor && git push && git push --tags`. CI builds and tests all three targets, runs `bloodpact prepublish` to stamp `optionalDependencies`, and publishes all platform packages and the root package via OIDC.
+4. Release with `npm version minor && git push && git push --tags`. CI builds and tests every target, runs `bloodpact prepublish` to stamp `optionalDependencies`, and publishes all platform packages and the root package via OIDC.
+
+## Upgrading
+
+An addon gets the CLI from npm and the library from Git. Upgrade them together:
+
+1. Run `npm install -D bloodpact@latest`.
+2. Set the same version in the `tag` of the `bloodpact` dependency in `package.blood`.
+3. Run `blood pkg update`.
+
+`bloodpact build` stops if the two are from different release lines, such as 0.5 and 0.6.
 
 ## Agent skill
 

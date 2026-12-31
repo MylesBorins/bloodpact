@@ -48,6 +48,24 @@ pub fn parse_manifest(source: str) -> ManifestInfo {
     ManifestInfo { name: name, version: version, has_ffi: has_ffi }
 }
 
+/// The Git tag that `package.lock` has for a package, if it came from one.
+@derive(bloodpact.Export)
+pub fn locked_tag(lock: str, dep: str) -> Option<str> {
+    let current = ""
+    for line in lock.lines() {
+        if extract_quoted_field(line, "name") is .Some(name) {
+            current = name
+        }
+        if extract_quoted_field(line, "ref") is .Some(ref_name) && current == dep {
+            let prefix = "refs/tags/"
+            if ref_name.starts_with(prefix) {
+                return .Some(ref_name[prefix.len()..ref_name.len()].clone())
+            }
+        }
+    }
+    .None
+}
+
 /// Named ESM exports read from `addon`. The locals start with `$`, which no Blood name can, so an
 /// export may share a name with anything else in the module.
 priv fn named_exports(exports: Vec<str>) -> str {
@@ -82,6 +100,30 @@ Package {
     assert info.name == "my_addon"
     assert info.version == "0.2.3"
     assert info.has_ffi
+}
+
+test "finds the locked tag of a package" {
+    let lock = """
+Lock {
+  deps: [
+    LockedDep {
+      name: "image"
+      ref: "refs/tags/v0.0.28"
+    }
+    LockedDep {
+      name: "bloodpact"
+      ref: "refs/tags/v0.6.2"
+    }
+    LockedDep {
+      name: "other"
+      ref: "refs/heads/main"
+    }
+  ]
+}
+"""
+    assert locked_tag(lock, "bloodpact") is .Some(tag) && tag == "v0.6.2"
+    assert locked_tag(lock, "other") is .None
+    assert locked_tag(lock, "missing") is .None
 }
 
 test "generates ESM wrapper" {
