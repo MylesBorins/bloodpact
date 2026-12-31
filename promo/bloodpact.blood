@@ -1,0 +1,1949 @@
+/// Bloodpact. One drop fills a carved sigil: a hexagon, a package, then three platforms.
+/// One scene unit is about 10 cm. 78 beats, 46 seconds. Rim ticks spell BLOODPACT in ASCII bits.
+namespace bloodshot.bloodpact
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+priv fn lerp(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
+
+// Cues in milliseconds. A beat is 625 ms, a bar is 2500 ms. Picture and sound both read these.
+// The dark opening bar runs before cue zero, so film time is cue time plus LEAD.
+priv const LEAD: u64 = 2500
+priv const FALL: u64 = 2500
+priv const HIT: u64 = 5000
+priv const TYPE_AT: u64 = 6875
+priv const KEY_MS: u64 = 46
+priv const CODE: u64 = 10000
+priv const CALL: u64 = 12500
+priv const BIND: u64 = 15000
+priv const WAIT: u64 = 20000
+priv const LAND: u64 = 22900
+priv const SHIP: u64 = 25000
+priv const SEAL: u64 = 32500
+/// The room goes dark around the tall one and the title. Then black.
+priv const OUT: u64 = 38600
+priv const STAMP: f32 = 1.25
+priv const LENGTH: u64 = 43167
+
+/// One beat is 14 frames at 24 fps. The film is 78 beats. Every cut, word and drum reads this clock.
+priv const BEAT: f32 = 0.5833333
+priv fn beat_ms(n: u64) -> u64 { n * 1750 / 3 }
+priv const CUTS: [f32; 10] = [2.3333, 7.0, 9.3333, 14.0, 18.6667, 25.6667, 28.0, 30.9167, 32.6667, 43.18]
+/// The code gets three bars instead of two.
+priv fn piece(film: f32) -> f32 { if film < 14.0 { film } else if film < 21.0 { 14.0 + (film - 14.0) / 1.5 } else { film - 2.33333 } }
+/// Film time in, set time out. Each set has its own clock.
+priv fn set_at(film: f32) -> f32 {
+    let x = film + 0.0005
+    if x < 2.3333 { x - 2.5 } else if x < 7.0 { (x - 2.3333) * 0.53 } else if x < 14.0 { x - 4.3333 } else if x < 18.6667 { x - 4.0 } else if x < 25.6667 { x + 1.3333 } else if x < 28.0 { std.f32.min(53.0 + (x - 25.6667) / 2.3333, 53.9999) } else if x < 32.6667 { x + 26.0 } else { x + 29.41667 }
+}
+/// Back again, so everything in the room can hear the drums.
+priv fn film_at(t: f32) -> f32 {
+    if t < 0.0 { t + 2.5 } else if t < 2.5 { t / 0.53 + 2.3333 } else if t < 9.8 { t + 4.3333 } else if t < 19.0 { t + 4.0 } else if t < 27.4 { t - 1.3333 } else if t < 40.0 { t + 4.5833 } else if t < 54.0 { 25.6667 + (t - 53.0) * 2.3333 } else if t < 60.0 { t - 26.0 } else { t - 29.41667 }
+}
+/// The drum hits the room answers, and how hard.
+priv fn pulse(x: f32) -> f32 {
+    let n = std.f32.floor(x / BEAT + 0.001)
+    let k = n.to_u64() % 4
+    let hit: f32 = if n == 16.0 || n == 56.0 { 1.6 } else if n > 48.0 && n < 56.0 { 0.0 } else if k == 0 { 1.0 } else if k == 2 && n > 16.0 { 0.7 } else { 0.0 }
+    let since = x - n * BEAT
+    hit * ui.clamp01(since * 24.0) * std.f32.exp(-4.0 * since)
+}
+priv const BONE: ui.Color = ui.Color.srgb(226u8, 217u8, 198u8, 1.0)
+priv const ASH: ui.Color = ui.Color.srgb(196u8, 180u8, 166u8, 1.0)
+priv const RED: ui.Color = ui.Color.srgb(236u8, 92u8, 78u8, 1.0)
+priv const GOLD: ui.Color = ui.Color.srgb(226u8, 206u8, 170u8, 1.0)
+priv const PIT: ui.Color = ui.Color.srgb(12u8, 7u8, 8u8, 1.0)
+
+priv const DISPLAY: u8 = 16u8
+priv const FACE: str = "assets/local/bloodpact/IMFELLDoublePica-Regular.ttf"
+priv const NEW_CMD: str = "npx bloodpact new my-addon"
+
+priv fn u_at(t: f32, at_ms: u64, dur_ms: u64) -> f32 {
+    ui.clamp01((t - at_ms.to_f32() / 1000.0) / (dur_ms.to_f32() / 1000.0))
+}
+priv fn snap(t: f32, at_ms: u64, dur_ms: u64) -> f32 { bloodshot.ease_at(bloodshot.Ease.snap(), u_at(t, at_ms, dur_ms)) }
+priv fn soft(u: f32) -> f32 { u * u * (3.0 - 2.0 * u) }
+priv fn hash(i: u64, salt: u64) -> f32 {
+    bloodshot.fract01(std.f32.sin(i.to_f32() * 12.9898 + salt.to_f32() * 78.233) * 4375.85)
+}
+priv fn lattice(x: f32, z: f32) -> f32 { bloodshot.fract01(std.f32.sin(x * 127.1 + z * 311.7) * 4375.85) }
+priv fn grit(x: f32, z: f32) -> f32 {
+    let ix = std.f32.floor(x)
+    let iz = std.f32.floor(z)
+    let fx = soft(x - ix)
+    let fz = soft(z - iz)
+    lerp(lerp(lattice(ix, iz), lattice(ix + 1.0, iz), fx), lerp(lattice(ix, iz + 1.0), lattice(ix + 1.0, iz + 1.0), fx), fz)
+}
+
+// The sigil, seen from above. Angles run anticlockwise with -Z at the top of the picture.
+priv const HEX_R: f32 = 1.3
+priv const SAT_R: f32 = 2.15
+priv const DEPTH: f32 = 0.10
+priv const LEVEL: f32 = -0.026
+priv const HALF: f32 = 3.3
+priv const GRID: u64 = 760
+priv const TAU: f32 = 6.2831853
+
+/// Signed distance to the nearest channel, and how far blood has run to get there.
+@derive(Copy)
+priv struct Cut { d: f32, run: f32 }
+
+priv fn nearer(a: Cut, b: Cut) -> Cut { if b.d < a.d { b } else { a } }
+
+priv fn polar(deg: f32, r: f32) -> bloodshot.V3 {
+    let a = deg * TAU / 360.0
+    v(std.f32.cos(a) * r, 0.0, 0.0 - std.f32.sin(a) * r)
+}
+
+priv fn bar(p: bloodshot.V3, a: bloodshot.V3, b: bloodshot.V3, w: f32, run: f32) -> Cut {
+    let ab = b.sub(a)
+    let len = ab.length()
+    let s = ui.clamp01(p.sub(a).dot(ab) / (len * len))
+    Cut { d: p.distance(a.add(ab.mul(s))) - w, run: run + s * len }
+}
+
+priv fn sat_deg(k: u64) -> f32 { 90.0 + 120.0 * k.to_f32() }
+priv fn sat_wait(k: u64) -> f32 { 1.3 * k.to_f32() }
+
+priv fn channel(x: f32, z: f32) -> Cut {
+    let p = v(x, 0.0, z)
+    let r = p.length()
+    let best = Cut { d: r - 0.27, run: r }
+    for k in 0..3 {
+        let spoke = 30.0 + 120.0 * k.to_f32()
+        let root = polar(spoke, HEX_R)
+        best = nearer(best, bar(p, v(0.0, 0.0, 0.0), root, 0.062, 0.0))
+        best = nearer(best, bar(p, root, polar(spoke + 60.0, HEX_R), 0.062, HEX_R))
+        best = nearer(best, bar(p, root, polar(spoke - 60.0, HEX_R), 0.062, HEX_R))
+        let wait = 2.0 * HEX_R + sat_wait(k)
+        let hub = polar(sat_deg(k), SAT_R)
+        best = nearer(best, bar(p, polar(sat_deg(k), HEX_R), hub, 0.05, wait))
+        let q = p.sub(hub)
+        best = nearer(best, Cut { d: q.length() - 0.21, run: wait + SAT_R - HEX_R - 0.21 + q.length() })
+        // A third of the outer ring leaves each bowl in both directions.
+        let ang = std.f32.atan2(0.0 - z, x) * 360.0 / TAU
+        let off = std.f32.abs(bloodshot.fract01((ang - sat_deg(k)) / 360.0 + 0.5) - 0.5) * 360.0
+        if off <= 60.0 {
+            best = nearer(best, Cut { d: std.f32.abs(r - SAT_R) - 0.042, run: wait + SAT_R - HEX_R + off * TAU / 360.0 * SAT_R })
+        }
+    }
+    best
+}
+
+/// Dry engraving on the rim: a long tick for a 1 bit, a short tick for a 0.
+priv fn engraving(x: f32, z: f32) -> f32 {
+    let r = std.f32.sqrt(x * x + z * z)
+    if r < 2.5 || r > 2.95 { return 1.0 }
+    let turn = bloodshot.fract01(0.25 - std.f32.atan2(0.0 - z, x) / TAU)
+    let slot = std.num.min<u64>((turn * 72.0).to_u64(), 71)
+    let word = "BLOODPACT"
+    let byte = word.byte(slot / 8).to_u64()
+    let one = (byte >> (7 - slot % 8)) % 2 == 1
+    let across = std.f32.abs(turn * 72.0 - slot.to_f32() - 0.5) * TAU * r / 72.0
+    let half: f32 = if one { 0.12 } else { 0.03 }
+    std.f32.max(across - 0.016, std.f32.abs(r - 2.72) - half)
+}
+
+
+priv fn grid_xz(i: u64) -> f32 { (i.to_f32() / GRID.to_f32() * 2.0 - 1.0) * HALF }
+
+
+/// Blood climbs the channel wall a little, so every edge carries its own thin highlight.
+priv fn meniscus(x: f32, z: f32) -> f32 {
+    0.016 * std.f32.exp(std.f32.min(channel(x, z).d, 0.0) / 0.02)
+}
+
+/// The liquid surface. Every vertex knows how far blood runs to reach it, so its height is a function of time.
+pub struct Pool {
+    priv at: Vec<bloodshot.V3>
+    /// Meniscus slope in x and z, and the run.
+    priv edge: Vec<bloodshot.V3>
+    /// Direction the run grows, in x and z.
+    priv way: Vec<bloodshot.V3>
+}
+
+priv const NOSE: f32 = 0.17
+
+/// Height of the free surface at a run, before the meniscus.
+priv fn surface_y(run: f32, t: f32) -> f32 {
+    let up = ui.clamp01((front(t) - run) / NOSE)
+    let body = lerp(0.0 - DEPTH - 0.035, LEVEL, std.f32.sqrt(1.0 - (1.0 - up) * (1.0 - up)))
+    let age = std.f32.max(t - 5.0, 0.0)
+    let ring = 0.012 * std.f32.exp(-2.6 * age - 7.0 * run) * std.f32.sin(run * 26.0 - age * 12.0)
+    let late = t - 27.5
+    let wave = if late > 0.0 { 0.012 * std.f32.exp(-1.1 * late) * std.f32.sin(run * 15.0 - late * 15.0) * ui.clamp01(late * 8.0) } else { 0.0 }
+    let calm = 0.0012 * std.f32.sin(run * 6.0 - t * 2.6) + 0.0005 * std.f32.sin(run * 13.0 - t * 3.7)
+    body + up * (ring + wave + calm)
+}
+
+impl bloodshot.PatchSource for Pool {
+    fn sample_vertex(p: Pool, i: u64, t_ns: u64) -> bloodshot.PatchVertex {
+        let t = bloodshot.secs(t_ns)
+        let at = p.at[i]
+        let edge = p.edge[i]
+        let way = p.way[i]
+        let y = surface_y(edge.z, t)
+        let slope = std.f32.clamp((surface_y(edge.z + 0.004, t) - surface_y(edge.z - 0.004, t)) / 0.008, -3.0, 3.0)
+        bloodshot.PatchVertex {
+            point: v(at.x, at.y + y, at.z)
+            normal: v(0.0 - edge.x - slope * way.x, 1.0, 0.0 - edge.y - slope * way.z).unit()
+        }
+    }
+}
+
+priv fn pour(mut g: bloodshot.Geometry3D) -> (Pool, bloodshot.DynamicMesh3D) fails { bloodshot.Error } {
+    let pool = Pool { at: [], edge: [], way: [] }
+    let rest = bloodshot.Mesh3D {}
+    let side = GRID + 1
+    let cell = 2.0 * HALF / GRID.to_f32()
+    let e: f32 = 0.004
+    let none = (side * side + 1).to_u32()
+    let seen = Vec.with_capacity<u32>(side * side)
+    for _ in 0..(side * side) { seen.push(none) }
+    for j in 0..GRID {
+        for i in 0..GRID {
+            if channel(grid_xz(i) + cell * 0.5, grid_xz(j) + cell * 0.5).d > 0.016 { continue }
+            for q in [0u64, 2u64, 1u64, 1u64, 2u64, 3u64] {
+                let gi = i + q % 2
+                let gj = j + q / 2
+                let slot = gj * side + gi
+                if seen[slot] == none {
+                    seen[slot] = pool.at.len().to_u32()
+                    let x = grid_xz(gi)
+                    let z = grid_xz(gj)
+                    let y = meniscus(x, z)
+                    pool.at.push(v(x, y, z))
+                    pool.edge.push(v((meniscus(x + e, z) - meniscus(x - e, z)) / (2.0 * e), (meniscus(x, z + e) - meniscus(x, z - e)) / (2.0 * e), channel(x, z).run))
+                    let rx = std.f32.clamp((channel(x + e, z).run - channel(x - e, z).run) / (2.0 * e), -1.0, 1.0)
+                    let rz = std.f32.clamp((channel(x, z + e).run - channel(x, z - e).run) / (2.0 * e), -1.0, 1.0)
+                    pool.way.push(v(rx, 0.0, rz))
+                    rest.positions.push(v(x, y, z))
+                    rest.normals.push(v(0.0, 1.0, 0.0))
+                    rest.uvs.push(bloodshot.UV3D { u: 0.0, v: 0.0 })
+                }
+                rest.indices.push(seen[slot])
+            }
+        }
+    }
+    let body = g.add_dynamic_mesh(move rest, false)?
+    (pool, body)
+}
+
+/// How far the front has run, in scene units.
+priv fn front(t: f32) -> f32 {
+    let hexagon = (2.0 * HEX_R + 0.02) * (1.0 - std.f32.pow(1.0 - u_at(t, HIT + 60, 4300), 1.6))
+    // The strike fills the middle bowl at once.
+    if t < 20.0 { return std.f32.max(hexagon, 0.52 * u_at(t, HIT, 200)) }
+    // Slow at first, and faster with every bowl it fills.
+    let at: [f32; 5] = [21.1667, 22.3333, 23.5, 24.6667, 25.8333]
+    let run: [f32; 5] = [2.62, 3.24, 4.54, 5.84, 8.48]
+    let pace: [f32; 5] = [0.25, 0.85, 1.12, 1.60, 1.90]
+    for i in 0..4 {
+        if t < at[i + 1] {
+            let h = at[i + 1] - at[i]
+            let u = ui.clamp01((t - at[i]) / h)
+            let w = 1.0 - u
+            return w * w * (1.0 + 2.0 * u) * run[i] + u * w * w * h * pace[i] + u * u * (3.0 - 2.0 * u) * run[i + 1] - u * u * w * h * pace[i + 1]
+        }
+    }
+    run[4]
+}
+
+priv const CANDLES: u64 = 11
+priv fn candle_at(i: u64) -> bloodshot.V3 {
+    let a = 14.0 + i.to_f32() * 360.0 / CANDLES.to_f32() + (if i == 2 { 10.0 } else { 21.0 }) * (hash(i, 3) - 0.5)
+    polar(a, 3.85 + (if i == 2 { 0.9 } else { 1.5 }) * hash(i, 4))
+}
+priv fn candle_h(i: u64) -> f32 { if i == 2 { 1.35 } else { 0.28 + 1.35 * hash(i, 5) } }
+priv fn flicker(i: u64, t: f32) -> f32 {
+    let p = hash(i, 6) * TAU
+    let x = film_at(t)
+    let gutter = std.f32.pow(grit(x * 2.1 + hash(i, 7) * 90.0, i.to_f32()), 4.0)
+    let kick = 1.0 + 0.16 * pulse(x)
+    kick * (1.0 - 0.34 * gutter + 0.05 * std.f32.sin(x * 5.3 + p) + 0.035 * std.f32.sin(x * 8.9 + p * 2.3))
+}
+
+
+/// On rails. The only movement is the slow one each shot asks for.
+priv fn camera(t: f32) -> bloodshot.Camera3D { track(t) }
+/// Where the blood has got to on the last arc of the ring, in degrees.
+priv fn nose(t: f32) -> f32 { 330.0 - (front(t) - (2.0 * HEX_R + sat_wait(2) + SAT_R - HEX_R)) / SAT_R * 360.0 / TAU }
+priv fn chasing(t: f32) -> bool { false }
+priv fn track(t: f32) -> bloodshot.Camera3D {
+    if chasing(t) {
+        // On the stone, right behind the blood.
+        let a = nose(t)
+        let eye = polar(a + 27.0, 2.42).add(v(0.0, 0.34, 0.0))
+        let aim = polar(a - 7.0, 2.02).add(v(0.0, 0.02, 0.0))
+        return bloodshot.Camera3D { eye, target: aim, fov_y_deg: 46.0, focus_distance: polar(a, SAT_R).distance(eye), lens_radius: 0.018 }
+    }
+    if t >= 60.0 {
+        let k = look(t)
+        let shot: fn(bloodshot.V3, bloodshot.V3, f32, f32, f32) -> bloodshot.Camera3D = { eye, target, fov, sharp, open => bloodshot.Camera3D { eye, target, fov_y_deg: fov, focus_distance: sharp, lens_radius: open } }
+        if k == 0 { return shot(v(0.0, lerp(2.6, 0.9, soft(climb(t))), lerp(12.5, 19.0, soft(climb(t)))), v(0.0, lerp(3.3, 1.75, soft(climb(t))), 0.0), 30.0, lerp(12.5, 19.0, soft(climb(t))), 0.03) }
+        let back = ui.clamp01((t - NAME_AT) / 2.2)
+        if k == 1 && back < 1.0 {
+            let g = soft(std.f32.pow(climb(t), 1.9))
+            let eye = v(0.0, lerp(4.4, 19.0, g), lerp(8.6, 3.0, g))
+            let aim = v(0.0, lerp(0.7, 0.0, g), lerp(0.0, 2.3, g))
+            // Even speed to the eye, so it eases off as the room opens up.
+            let e = 1.0 - std.f32.pow(1.0 - back, 2.2)
+            let far = eye.distance(aim)
+            let d = 0.09 * std.f32.pow(far / 0.09, e)
+            let way = v(0.0, 1.0, 0.22).lerp(eye.sub(aim).unit(), soft(e)).unit()
+            let at = v(0.0, -0.03, 0.0).lerp(aim, soft(ui.clamp01(d / far)))
+            return shot(at.add(way.mul(d)), at, 37.0, d, 0.03 * ui.clamp01(d / 6.0))
+        }
+        if k == 1 { return shot(v(0.0, lerp(4.4, 19.0, soft(std.f32.pow(climb(t), 1.9))), lerp(8.6, 3.0, soft(std.f32.pow(climb(t), 1.9)))), v(0.0, lerp(0.7, 0.0, soft(std.f32.pow(climb(t), 1.9))), lerp(0.0, 2.3, soft(std.f32.pow(climb(t), 1.9)))), 37.0, lerp(9.2, 18.6, soft(std.f32.pow(climb(t), 1.9))), 0.03) }
+        if k == 2 { return shot(v(0.0, 3.4, 11.4), v(0.0, 0.25, -1.6), 38.0, 11.0, 0.04) }
+        if k == 3 { return shot(v(0.0, 0.2, lerp(8.6, 10.6, soft(climb(t)))), v(0.0, lerp(0.30, -0.62, soft(climb(t))), 0.0), 30.0, lerp(8.1, 10.1, soft(climb(t))), 0.05) }
+        if k == 4 { return shot(v(0.0, lerp(4.4, 2.2, soft(climb(t))), lerp(19.0, 28.0, soft(climb(t)))), v(0.0, lerp(4.4, 2.2, soft(climb(t))), 0.0), 30.0, lerp(20.5, 29.5, soft(climb(t))), 0.03) }
+        return shot(v(0.0, 3.05, 0.35), v(0.0, 2.72, TALL_Z), 30.0, 3.75, 0.010)
+    }
+    if t >= 56.9167 {
+        // Close enough to see her blink.
+        let u = std.f32.pow(ui.clamp01((t - 57.66) / 0.98), 1.8)
+        return bloodshot.Camera3D { eye: v(0.0, 3.09, -1.75), target: v(0.035, 3.045, TALL_Z).lerp(v(0.02, 2.94, TALL_Z), soft(ui.clamp01((t - 57.60) / 0.75))), fov_y_deg: 13.0 * std.f32.pow(0.10, u), focus_distance: 1.52, lens_radius: 0.006 }
+    }
+    if t >= 54.0 {
+        return bloodshot.Camera3D { eye: v(0.0, 3.09, -1.75), target: v(0.0, 3.13, TALL_Z), fov_y_deg: 30.0, focus_distance: 1.52, lens_radius: 0.010 }
+    }
+    if t >= 53.0 {
+        // He does not move. The lens goes to him.
+        let u = u_at(t, 53000, 1000)
+        let eye = v(0.0, lerp(3.0, 3.42, u), lerp(1.6, -3.05, soft(u)))
+        return bloodshot.Camera3D { eye, target: v(0.03, lerp(3.45, 3.40, u), TALL_Z), fov_y_deg: 36.0, focus_distance: std.f32.max(eye.z - TALL_Z - 0.7, 0.4), lens_radius: 0.03 }
+    }
+    if t >= 52.5 {
+        let u = u_at(t, 52500, 500)
+        return bloodshot.Camera3D { eye: v(0.0, lerp(7.6, 6.2, u), 1.1), target: v(0.0, 0.0, 0.05), fov_y_deg: 42.0, focus_distance: 5.6, lens_radius: 0.03 }
+    }
+    if t >= 52.0 {
+        let u = u_at(t, 52000, 500)
+        return bloodshot.Camera3D { eye: v(-0.5, 1.15, lerp(7.0, 6.7, u)), target: v(-0.1, 1.35, 0.0), fov_y_deg: 30.0, focus_distance: 3.2, lens_radius: 0.04 }
+    }
+    if t >= 51.0 {
+        let u = u_at(t, 51000, 1000)
+        return bloodshot.Camera3D { eye: v(0.0, 1.5, lerp(0.7, 0.1, u)), target: v(0.0, 2.35, -5.6), fov_y_deg: 48.0, focus_distance: 6.2, lens_radius: 0.03 }
+    }
+    if t >= 50.0 {
+        let u = u_at(t, 50000, 1000)
+        return bloodshot.Camera3D { eye: v(0.0, lerp(0.62, 0.95, u), lerp(4.6, 4.2, u)), target: v(0.0, lerp(0.75, 1.55, u), -1.0), fov_y_deg: 48.0, focus_distance: 3.6, lens_radius: 0.022 }
+    }
+    if t >= 40.0 {
+        // Down among the candles. They are sharp. The blade behind them is not.
+        let u = u_at(t, 40000, 5000)
+        let eye = v(lerp(-1.5, -1.2, u), 1.25, lerp(8.6, 8.3, u))
+        return bloodshot.Camera3D { eye, target: v(-2.1, 1.75, 0.0), fov_y_deg: 34.0, focus_distance: 4.4, lens_radius: 0.055 }
+    }
+    if t < 0.0 {
+        // One wick in the dark. It catches, then its neighbours do.
+        let u = (t + 2.5) / 2.5
+        let at = candle_at(2)
+        let top = v(at.x, candle_h(2) - 0.35, at.z)
+        let eye = top.add(v(lerp(-1.62, -1.46, u), lerp(0.20, 0.26, u), lerp(-1.22, -1.08, u)))
+        let aim = top.add(v(-0.17, lerp(0.05, 0.10, u), 0.23))
+        return bloodshot.Camera3D { eye, target: aim, fov_y_deg: 30.0, focus_distance: top.sub(eye).dot(aim.sub(eye).unit()), lens_radius: 0.035 }
+    }
+    if t < 2.5 {
+        // The whole altar, square on, with a slow push.
+        let u = t / 2.5
+        let eye = v(lerp(-2.7, -2.45, u), lerp(1.75, 1.68, u), lerp(8.5, 8.1, u))
+        let aim = v(0.75, 0.80, 0.0)
+        return bloodshot.Camera3D { eye, target: aim, fov_y_deg: 36.5, focus_distance: aim.distance(eye) - 0.6, lens_radius: 0.03 }
+    }
+    if t < 5.0 {
+        // With the drop, all the way down.
+        let y = follow_y(t)
+        // Start tight on the drop, then fall back as the altar comes up.
+        let back = lerp(0.66, 1.0, std.f32.pow(u_at(t, FALL + 500, 2000), 1.15))
+        let eye = v(0.95 * back, y + (0.42 - y * 0.20) * back, 2.55 * back)
+        let aim = v(-0.17 * back, y * 0.98 + 0.06 + 0.20 * (1.0 - u_at(t, FALL + 700, 1300)), 0.0)
+        return bloodshot.Camera3D { eye, target: aim, fov_y_deg: 30.0, focus_distance: aim.distance(eye), lens_radius: 0.045 }
+    }
+    if t < 10.0 {
+        let u = bloodshot.ease_at(bloodshot.Ease.Bezier { x1: 0.3, y1: 0.0, x2: 0.3, y2: 1.0 }, u_at(t, HIT, 4900))
+        let eye = v(lerp(-0.9, -1.1, u), lerp(1.0, 6.0, u), lerp(2.2, 4.0, u))
+        let aim = v(0.0, 0.0, lerp(0.0, 0.42, u))
+        return bloodshot.Camera3D { eye, target: aim, fov_y_deg: 36.0, focus_distance: aim.distance(eye), lens_radius: 0.022 }
+    }
+    if t < 15.0 {
+        let u = u_at(t, CODE, 5000)
+        let eye = v(lerp(2.3, 1.5, u), 0.72, lerp(2.5, 2.9, u))
+        return bloodshot.Camera3D { eye, target: v(0.0, 0.0, -0.2), fov_y_deg: 38.0, focus_distance: 2.7, lens_radius: 0.07 }
+    }
+    if t < 20.0 {
+        // They have closed in. The box is shut.
+        let u = u_at(t, BIND, 5000)
+        let eye = v(lerp(-2.3, -2.0, u), lerp(3.0, 3.2, u), lerp(7.0, 6.6, u))
+        let aim = v(-1.5, 1.25, -0.6)
+        return bloodshot.Camera3D { eye, target: aim, fov_y_deg: 40.0, focus_distance: aim.distance(eye), lens_radius: 0.03 }
+    }
+    if t < 27.5 {
+        let u = u_at(t, 20000, 7500)
+        let eye = v(lerp(-0.9, 0.5, u), lerp(5.5, 5.9, u), lerp(8.0, 7.5, u))
+        let aim = v(0.0, 1.42, -1.1)
+        return bloodshot.Camera3D { eye, target: aim, fov_y_deg: 45.0, focus_distance: aim.distance(eye), lens_radius: 0.02 }
+    }
+    let drift = 1.0 - std.f32.exp(-0.8 * (t - 27.5))
+    let eye = v(-2.86, lerp(7.7, 7.4, drift), lerp(8.2, 7.9, drift))
+    let aim = v(-2.86, 0.0, 0.0)
+    bloodshot.Camera3D { eye, target: aim, fov_y_deg: 36.0, focus_distance: aim.distance(eye), lens_radius: 0.014 }
+}
+
+priv fn lit(i: u64, t: f32) -> f32 {
+    let beats: [f32; 11] = [-0.75, -1.3333, -1.9167, 0.0, 0.0, 0.62, 0.62, 0.62, 0.0, 0.62, 0.0]
+    // The small candles behind catch in a loose wave.
+    let at = if i < CANDLES { beats[i] } else { -1.3 + 1.9 * hash(i, 71) }
+    let u = ui.clamp01((t - at) / 0.42)
+    // At the end something puts them out, one by one.
+    let out = 30.0 + 1.5 * hash(i, 72)
+    let kept = 1.0 - soft(ui.clamp01((t - out) / 0.22))
+    kept * soft(u) * (1.0 + 0.35 * std.f32.exp(-5.0 * std.f32.max(t - at - 0.3, 0.0)) * u)
+}
+
+/// How much of the room is left at the end.
+priv fn dusk(t: f32) -> f32 { (1.0 - 0.93 * soft(ui.clamp01((t - 30.0) / 1.6))) * (1.0 - soft(ui.clamp01((t - 31.25) / 1.0))) }
+
+/// The small candles further out.
+priv const EXTRAS: u64 = 26
+priv fn extra_at(i: u64) -> bloodshot.V3 { polar(360.0 * hash(i, 73), 5.4 + 3.4 * hash(i, 74)) }
+
+@derive(Copy)
+priv struct Watcher { at: bloodshot.V3, lean: f32, size: f32 }
+
+/// The congregation. It stands a little closer every time the picture cuts.
+priv fn watchers(t: f32) -> Vec<Watcher> {
+    let out: Vec<Watcher> = []
+    if t < 99.0 { return out }
+    let size: fn(u64) -> f32 = { i => 0.94 + 0.12 * hash(i, 81) }
+    if t < 0.0 {
+        out.push(Watcher { at: v(6.6, 0.0, 1.5), lean: 0.0, size: 1.0 })
+        out.push(Watcher { at: v(5.2, 0.0, 4.4), lean: 0.0, size: 0.96 })
+        out.push(Watcher { at: v(8.6, 0.0, -1.4), lean: 0.0, size: 1.03 })
+        return out
+    }
+    if t < 10.0 {
+        let r: f32 = if t < 2.5 { 7.2 } else { 6.7 }
+        for i in 0..7 { out.push(Watcher { at: polar(30.0 + 20.0 * i.to_f32() + 5.0 * (hash(i, 82) - 0.5), r + 0.5 * hash(i, 83)), lean: 0.03, size: size(i) }) }
+        return out
+    }
+    if t < 15.0 {
+        // One of them moves while you read.
+        let creep = u_at(t, CODE + 600, 4400)
+        for i in 0..6 {
+            let r = if i == 3 { lerp(7.4, 5.0, creep) } else { 6.9 }
+            out.push(Watcher { at: polar(76.0 + 19.0 * i.to_f32(), r), lean: 0.04, size: size(i) })
+        }
+        return out
+    }
+    if t < 20.0 {
+        // Close enough now to touch the stone.
+        for i in 0..7 { out.push(Watcher { at: polar(-14.0 + 24.0 * i.to_f32(), 5.5 + 0.4 * hash(i, 84)), lean: 0.05, size: size(i) }) }
+        return out
+    }
+    if t < 27.5 {
+        for i in 0..9 { if i == 2 { continue }
+            out.push(Watcher { at: polar(-8.0 + 24.5 * i.to_f32(), 5.9), lean: 0.06, size: size(i) }) }
+        return out
+    }
+    for i in 0..3 { out.push(Watcher { at: polar(if i < 2 { 26.0 + 27.0 * i.to_f32() } else { 125.0 }, 6.3), lean: 0.05, size: size(i) }) }
+    out
+}
+
+/// A robe with nothing in the hood. Y up, facing +Z, about 4.6 units tall.
+/// Up close: a heavy hood and what it is hiding. The head under it is a ball of radius one.
+priv const HIM_Z: f32 = -4.2
+priv fn blink(t: f32, at: f32) -> f32 { soft(ui.clamp01((t - at) / 0.09)) * (1.0 - soft(ui.clamp01((t - at - 0.20) / 0.17))) }
+priv fn part(m: bloodshot.Transform3D, wide: f32, tall: f32, x: f32, h: f32, z: f32) -> bloodshot.V3 {
+    m.origin.add(m.x.mul(x * wide)).add(m.y.mul(h * tall)).add(m.z.mul(z * wide))
+}
+priv fn feed(x: f32, from: f32) -> bloodshot.Transform3D {
+    let p = ui.clamp01((x - from) / STAMP)
+    let k = 0.25 + 0.75 * std.f32.sqrt(ui.clamp01(p / 0.5))
+    let u = ui.clamp01((p - 0.52) / 0.48)
+    bloodshot.Transform3D.at(v(0.0, 0.08 + 2.5 * (1.0 - std.f32.pow(u, 1.75)) + 0.282 * (1.0 - k), 0.0)).scaled(k, k, k)
+}
+priv fn candle(f: Film, mut s: bloodshot.Scene3D, shape: u64, spot: bloodshot.V3, live: f32, glow: f32) {
+    let top = spot.add(v(0.0, candle_h(shape) + 0.6, 0.0))
+    s.instance(f.waxes[shape], bloodshot.Transform3D.at(spot), bloodshot.Material3D {
+        albedo: v(0.50, 0.42, 0.30), roughness: 0.55, texture_strength: 0.5, texture_scale: 6.0, subsurface_radius: v(0.10, 0.04, 0.016)
+        emission: v(0.26, 0.115, 0.042).mul(std.f32.max(live, 0.0001)), emissive_map: f.wax_map
+    })
+    s.instance(f.wick, bloodshot.Transform3D.at(top.add(v(0.0, -0.05, 0.0))), bloodshot.Material3D { albedo: v(0.01, 0.01, 0.01), roughness: 0.9 })
+    if live < 0.02 { return }
+    s.instance(f.flame, bloodshot.Transform3D.at(top.add(v(0.0, -0.01, 0.0))).scaled(std.f32.min(live, 1.15), live, std.f32.min(live, 1.15)), bloodshot.Material3D { emission: v(4.2, 2.25, 0.62).mul(std.f32.min(live, 1.1)), emissive_map: f.flame_map, albedo: v(0.0, 0.0, 0.0), base_ior: 1.0 })
+    if glow > 0.0 { s.point_light(f.panel, bloodshot.PointLight3D { position: top.add(v(0.0, 0.24, 0.0)), intensity: v(8.5, 4.5, 1.95).mul(live * glow), softening2: 0.03, radius: 0.05, specular_scale: 0.2, scatter: 0.0 }) }
+}
+priv fn ground(f: Film, mut s: bloodshot.Scene3D, wet: f32) {
+    s.instance(f.floor, bloodshot.Transform3D.at(v(0.0, -0.95, 0.0)), bloodshot.Material3D { albedo: v(0.030, 0.027, 0.028), roughness: 0.50, texture_strength: 0.6, texture_scale: 0.8, wetness: wet, base_ior: if wet > 0.0 { 1.5 } else { 1.0 } })
+}
+priv fn slab(f: Film, mut s: bloodshot.Scene3D, c: bloodshot.V3) {
+    s.instance(f.stone, bloodshot.Transform3D.at(c), bloodshot.Material3D { albedo: v(0.105, 0.098, 0.100), roughness: 0.66 })
+}
+priv fn dagger(f: Film, mut s: bloodshot.Scene3D, c: bloodshot.V3, turn: f32, tall: f32) {
+    s.instance(f.blade, bloodshot.Transform3D.at(c.add(v(0.0, 2.862, 0.0))).yaw(turn).scaled(1.0, tall, 1.0), bloodshot.Material3D { albedo: v(0.50, 0.49, 0.50), metallic: 1.0, roughness: 0.30, texture_strength: 0.25, texture_scale: 5.0 })
+}
+/// Blood that has come off the stone. It rises slowly and does not stop.
+priv fn lifted(f: Film, mut s: bloodshot.Scene3D, x: f32, dt: f32) {
+    if x < 99.0 { return }
+    let cloud = bloodshot.SphereCloud3D {}
+    let high: fn(f32, f32) -> f32 = { a, k =>
+        let up = 0.06 + 4.9 * std.f32.pow(ui.clamp01((a - 26.0) / 4.0), 1.25) * (0.25 + 0.95 * k)
+        if a < 32.0 { up } else { up * std.f32.max(1.0 - 22.0 * (a - 32.0) * (a - 32.0), 0.0) }
+    }
+    for i in 0..520 {
+        let k = hash(i, 101)
+        let kind = i % 5
+        let spot = if kind < 2 { polar(360.0 * hash(i, 102), SAT_R) } else if kind < 4 {
+            let c = i % 6
+            polar(30.0 + 60.0 * c.to_f32(), HEX_R).lerp(polar(90.0 + 60.0 * c.to_f32(), HEX_R), hash(i, 103))
+        } else { polar(30.0 + 120.0 * (i % 3).to_f32(), HEX_R * hash(i, 104)) }
+        if x >= 29.0 && x < 30.0 && std.f32.abs(spot.x) < 0.55 { continue }
+        let y = high(x, k)
+        if x > 30.0 && y < 0.02 { continue }
+        let sway = 0.05 * std.f32.sin(x * 3.0 + 40.0 * k)
+        cloud.push_droplet(bloodshot.Droplet { position: v(spot.x + sway, y, spot.z), radius: 0.014 + 0.052 * hash(i, 105) * hash(i, 106), velocity: v(0.0, high(x + dt, k) - y, 0.0) })
+    }
+    s.sphere_cloud(cloud, bloodshot.Transform3D {}, liquid(0.05))
+}
+priv const TALL_Z: f32 = -4.4
+/// Four seconds with nothing held back.
+priv fn frenzy(f: Film, mut s: bloodshot.Scene3D, t: f32, t1: f32) {
+    let x = film_at(t)
+    let hot = 1.0 + 0.45 * pulse(x)
+    let up = v(0.0, 1.0, 0.0)
+    ground(f, mut s, if t >= 52.5 && t < 53.0 { 0.0 } else { 0.62 })
+    slab(f, mut s, v(0.0, 0.0, 0.0))
+    s.dynamic_instance(f.body, f.pool, (t.to_f64() * 1000000000.0).to_u64(), bloodshot.Transform3D {}, liquid(0.07))
+    if t < 52.0 {
+        // They look at the stone. Cut. They look at you.
+        let eye = track(t).eye
+        for i in 0..7 {
+            let at = polar(15.0 + 25.0 * i.to_f32(), 5.7)
+            let stone = std.f32.atan2(0.0 - at.x, 0.0 - at.z)
+            let lens = std.f32.atan2(eye.x - at.x, eye.z - at.z)
+            let stand = bloodshot.Transform3D.at(v(at.x, -0.95, at.z)).yaw(if t < 51.0 { stone } else { lens })
+            let big = if i == 3 { 1.22 } else { 1.0 }
+            figure(f, mut s, stand.rotated_about(stand.x, 0.04), big, if i == 3 { 0 } else { i + 1 }, 1.0)
+        }
+    }
+    if t >= 53.0 {
+        for i in 0..0 {
+            let at = v(if i == 0 { -3.1 } else { 3.1 }, -0.95, -7.2)
+            figure(f, mut s, bloodshot.Transform3D.at(at).yaw(if i == 0 { 0.3 } else { -0.3 }), 1.0, i + 1, 1.0)
+        }
+        let z = TALL_Z
+        let stand = bloodshot.Transform3D.at(v(0.0, -0.95, z))
+        let lean = stand.rotated_about(stand.x, 0.10)
+        figure(f, mut s, lean, 1.1, 0, 1.0)
+        let head = lean.origin.add(lean.y.mul(3.90 * 1.1)).add(lean.z.mul(0.50 * 1.1))
+        s.set_light_specular(0.0)
+        s.area_light(f.panel, v(-3.2, 7.0, -10.5), v(0.0, 3.0, -4.4), up, 2.4, 3.4, v(330.0, 350.0, 360.0))
+        s.area_light(f.panel, v(3.6, 5.2, -9.5), v(0.0, 3.0, -4.4), up, 1.6, 3.0, v(250.0, 200.0, 150.0))
+        s.spot(f.panel, bloodshot.Spot3D { center: v(-1.2, 8.5, -11.0), aim: v(0.3, 1.5, -2.0), radiance: v(2500.0, 2250.0, 1900.0), width: 0.5, height: 0.5, inner_deg: 12.0, outer_deg: 24.0, scatter: 1.0 })
+    }
+    if t >= 52.0 && t < 52.5 {
+        // Fire, close. The flames leap.
+        for i in 0..6 {
+            let at: [bloodshot.V3; 6] = [v(-1.25, -0.95, 3.7), v(-0.55, -0.95, 3.3), v(0.35, -0.95, 3.6), v(1.05, -0.95, 3.2), v(-1.9, -0.95, 2.9), v(1.8, -0.95, 3.5)]
+            candle(f, mut s, [2u64, 5, 2, 7, 4, 9][i], at[i], flicker(i, t) * 1.15, 0.5)
+        }
+    } else {
+        for i in 0..CANDLES {
+            let at = candle_at(i)
+            if t >= 53.0 && std.f32.abs(at.x) < 1.6 { continue }
+            if t < 51.0 && at.z > 2.4 { continue }
+            candle(f, mut s, i, v(at.x, -0.95, at.z), flicker(i, t), 0.55)
+        }
+    }
+    if !(t >= 51.0 && t < 52.0) { lifted(f, mut s, x, t1 - t) }
+    s.set_light_specular(0.25)
+    s.spot(f.panel, bloodshot.Spot3D { center: v(-2.2, 11.0, -4.6), aim: v(0.0, 0.0, 0.0), radiance: v(1500.0, 1420.0, 1300.0).mul(hot), width: 0.35, height: 0.35, inner_deg: 9.0, outer_deg: 18.0, scatter: 0.3 })
+    s.set_light_specular(0.0)
+    if t >= 51.0 && t < 52.0 { s.area_light(f.panel, v(6.0, 7.5, -11.0), v(0.0, 3.0, -5.6), up, 5.0, 4.0, v(420.0, 390.0, 340.0).mul(hot)); s.spot(f.panel, bloodshot.Spot3D { center: v(0.6, 8.8, -11.5), aim: v(0.0, 1.8, -3.0), radiance: v(2500.0, 2250.0, 1900.0), width: 0.5, height: 0.5, inner_deg: 14.0, outer_deg: 27.0, scatter: 1.0 }) }
+    s.area_light(f.panel, v(-6.5, 8.5, -14.0), v(0.0, 2.8, -6.0), up, 5.0, 6.0, v(430.0, 450.0, 430.0))
+    s.area_light(f.panel, v(4.5, 7.0, 4.0), v(0.0, 0.0, 0.0), up, 2.6, 2.6, v(34.0, 22.0, 14.0).mul(hot))
+    s.set_light_specular(1.0)
+    s.area_light(f.panel, v(-3.4, 3.6, 1.6), v(0.0, 1.0, 0.0), up, 0.7, 4.5, v(46.0, 44.0, 44.0))
+}
+/// The work goes on behind. In front, nothing stops for it.
+priv fn vigil(f: Film, mut s: bloodshot.Scene3D, t: f32, t1: f32) {
+    let c = v(0.0, 0.0, 0.0)
+    ground(f, mut s, 0.62)
+    slab(f, mut s, c)
+    s.dynamic_instance(f.body, f.pool, ((18.0 + (t - 40.0) * 0.3).to_f64() * 1000000000.0).to_u64(), bloodshot.Transform3D {}, liquid(0.05))
+    dagger(f, mut s, c, 0.42, 1.0)
+    let land = 40.0 + bloodshot.secs(bloodshot.ms(LAND - WAIT))
+    let from = land - STAMP
+    if t < land { s.moving_instance(f.drop, feed(t, from), feed(std.f32.min(t1, land), from), liquid(0.05)) }
+    let step = (std.f32.max(t - land, 0.0) * 60.0 + 0.01).to_u64()
+    if t >= land && step < f.crown.len() { match f.crown[step] { .Some(id) => s.instance(id, bloodshot.Transform3D {}, liquid(0.05)), .None => () } }
+    // They wait too.
+    for i in 0..0 {
+        let at = polar(48.0 + 36.0 * i.to_f32(), 5.6)
+        figure(f, mut s, bloodshot.Transform3D.at(v(at.x, -0.95, at.z)).yaw(std.f32.atan2(0.0 - at.x, 0.0 - at.z)), 1.0, i + 1, 1.0)
+    }
+    let row: [bloodshot.V3; 7] = [v(-3.1, -0.95, 4.5), v(-2.0, -0.95, 3.9), v(0.25, -0.95, 4.3), v(1.7, -0.95, 3.7), v(-3.9, -0.95, 1.2), v(3.6, -0.95, 0.4), v(2.7, -0.95, 3.4)]
+    let shapes: [u64; 7] = [2, 5, 2, 7, 4, 1, 9]
+    for i in 0..7 { candle(f, mut s, shapes[i], row[i], flicker(i, t), 0.55) }
+    s.set_light_specular(0.25)
+    s.spot(f.panel, bloodshot.Spot3D { center: v(-3.4, 9.5, 2.2), aim: c, radiance: v(1500.0, 1500.0, 1380.0), width: 0.35, height: 0.35, inner_deg: 13.0, outer_deg: 22.0, scatter: 0.3 })
+    let up = v(0.0, 1.0, 0.0)
+    s.set_light_specular(1.0)
+    s.area_light(f.panel, v(-3.4, 3.6, 1.6), v(0.0, 3.1, 0.0), up, 0.7, 4.5, v(46.0, 54.0, 70.0))
+    s.area_light(f.panel, v(-4.5, 6.5, 0.5), v(0.0, 3.0, -5.5), up, 2.0, 2.0, v(34.0, 30.0, 25.0))
+    s.area_light(f.panel, v(3.0, 3.7, -1.3), v(0.0, 3.1, 0.0), up, 0.5, 4.5, v(58.0, 38.0, 24.0))
+}
+/// The tall one. In every shot he stands a little nearer. Depth and side are measured from the lens.
+priv fn tall_one(f: Film, mut s: bloodshot.Scene3D, t: f32) {
+    let still = if t < 0.0 { track(-0.9) } else if t < 2.5 { track(1.2) } else if t < 5.0 { track(2.9) } else if t < 27.5 { track(23.0) } else { track(29.0) }
+    let look = still.target.sub(still.eye)
+    let ahead = v(look.x, 0.0, look.z).unit()
+    let right = ahead.cross(v(0.0, 1.0, 0.0)).unit()
+    let far = if t < 0.0 { 15.5 } else if t < 2.5 { 14.6 } else if t < 5.0 { 7.6 } else { lerp(13.6, 12.0, u_at(t, 20400, 6300)) }
+    let side = if t < 0.0 { 2.0 } else if t < 2.5 { 0.1 } else if t < 5.0 { 1.35 } else { 2.5 }
+    let at = if t < 27.5 { v(still.eye.x, 0.0, still.eye.z).add(ahead.mul(far)).add(right.mul(side)) } else { v(0.0, 0.0, HIM_Z) }
+    let turn = if t < 27.5 { std.f32.atan2(still.eye.x - at.x, still.eye.z - at.z) } else { std.f32.atan2(0.0 - at.x, 0.0 - at.z) }
+    let size: f32 = 1.22
+    let stand = bloodshot.Transform3D.at(v(at.x, -0.95, at.z)).yaw(turn)
+    let lean = stand.rotated_about(stand.x, if t < 27.5 { 0.03 } else { 0.13 })
+    figure(f, mut s, lean, size, 0, 1.0)
+    let head = lean.origin.add(lean.y.mul(4.10 * size)).add(lean.z.mul(0.10))
+    let show = if t < 0.0 { soft(ui.clamp01((t + 1.5) / 0.9)) } else { 1.0 }
+    if show < 0.004 { return }
+    let up = v(0.0, 1.0, 0.0)
+    s.set_light_specular(0.0)
+    if t >= 27.5 {
+        // From high in front, so the empty hood reads as empty.
+        let on = soft(u_at(t, 31300, 1000))
+        if on > 0.004 { s.area_light(f.panel, head.add(v(-1.1, 1.5, 2.6)), head, up, 1.2, 0.8, v(15.0, 12.6, 10.0).mul(on)) }
+    }
+    s.area_light(f.panel, head.add(stand.x.mul(1.7)).add(stand.z.mul(-1.3)).add(up.mul(1.2)), head.add(up.mul(-0.5)), up, 0.6, 2.2, v(60.0, 56.0, 50.0).mul(show * (if t < 0.0 { 3.0 } else { 2.1 })))
+    s.area_light(f.panel, head.add(stand.x.mul(-1.9)).add(stand.z.mul(0.6)).add(up.mul(0.9)), head.add(up.mul(-0.6)), up, 0.6, 2.0, v(16.0, 11.5, 7.5).mul(show * (if t < 0.0 { 4.0 } else { 2.4 })))
+    s.set_light_specular(1.0)
+}
+priv fn egg(p: bloodshot.V3, c: bloodshot.V3, r: bloodshot.V3) -> f32 {
+    let q = p.sub(c)
+    let k = v(q.x / r.x, q.y / r.y, q.z / r.z).length()
+    (k - 1.0) * std.f32.min(r.x, std.f32.min(r.y, r.z))
+}
+priv fn limb(p: bloodshot.V3, a: bloodshot.V3, b: bloodshot.V3, ra: f32, rb: f32) -> f32 {
+    let ab = b.sub(a)
+    let s = ui.clamp01(p.sub(a).dot(ab) / ab.dot(ab))
+    p.distance(a.add(ab.mul(s))) - lerp(ra, rb, s)
+}
+/// Something thin under wet cloth. Y up, facing +Z, about 4.5 units tall. It hangs its head, and its arms are too long.
+@derive(Copy)
+priv struct Wraith { tilt: f32 }
+impl bloodshot.SdfField for Wraith {
+    fn dist(f: Wraith, p0: bloodshot.V3) -> f32 {
+        // The spine curls forward and off to one side.
+        let c = ui.clamp01((p0.y - 1.6) / 2.6)
+        let p = v(p0.x - 0.20 * f.tilt * c * c, p0.y, p0.z - 0.34 * c * c)
+        let h = ui.clamp01(p.y / 3.5)
+        let ang = std.f32.atan2(p.x, p.z)
+        let low = (1.0 - h) * (1.0 - h)
+        // Cloth pulled down by its own weight: sharp creases, not flutes.
+        let pull = ang * 5.0 + 1.1 * std.f32.sin(p.y * 0.9 + 2.0 * f.tilt) + 0.5 * std.f32.sin(p.y * 2.3 + ang * 3.0)
+        let crease = 1.0 - std.f32.abs(std.f32.sin(pull))
+        let fine = 1.0 - std.f32.abs(std.f32.sin(ang * 13.0 + 1.4 * std.f32.sin(p.y * 1.7 + ang)))
+        let fold = (0.12 * crease * crease + 0.035 * fine * fine) * (0.22 + low)
+        let wide = lerp(0.86, 0.40, std.f32.pow(h, 0.55))
+        let deep = lerp(0.72, 0.27, std.f32.pow(h, 0.60))
+        let q = std.f32.sqrt((p.x / wide) * (p.x / wide) + (p.z / deep) * (p.z / deep))
+        // Rags. The hem never quite reaches the floor.
+        let hem = 0.10 + 0.55 * std.f32.pow(grit(ang * 3.1 + 9.0, f.tilt * 5.0 + 2.0), 2.0) + 0.16 * grit(ang * 9.0 + 30.0, 4.0)
+        let gown = std.f32.max((q - 1.0) * deep + fold, std.f32.max(p.y - 3.45, (hem - p.y) * 0.45))
+        let body = bloodshot.sdf_smin_quad(gown, egg(p, v(0.0, 3.18, -0.02), v(0.44, 0.30, 0.27)), 0.26)
+        let drop = if p.x > 0.0 { 0.12 * f.tilt } else { -0.12 * f.tilt }
+        let ax = v(std.f32.abs(p.x), p.y + drop, p.z)
+        let wave = 0.028 * (1.0 - std.f32.abs(std.f32.sin(p.x * 11.0 + p.z * 9.0 + 0.9 * p.y)))
+        let sleeve = bloodshot.sdf_smin_quad(limb(ax, v(0.42, 3.10, 0.0), v(0.66, 2.36, -0.02), 0.150, 0.130), limb(ax, v(0.66, 2.36, -0.02), v(0.76, 1.30, 0.14), 0.130, 0.200), 0.10) + wave
+        let open = limb(ax, v(0.74, 1.50, 0.12), v(0.79, 0.95, 0.18), 0.08, 0.165)
+        let dressed = bloodshot.sdf_smin_quad(body, bloodshot.sdf_smax_quad(sleeve, 0.0 - open, 0.03), 0.09)
+        // The head hangs. The cloth falls past the face on both sides.
+        let a = 0.30 * f.tilt
+        let k = p.sub(v(0.0, 3.50, 0.04))
+        let o = v(k.x * std.f32.cos(a) - k.y * std.f32.sin(a), k.x * std.f32.sin(a) + k.y * std.f32.cos(a), k.z)
+        let crown = bloodshot.sdf_smin_quad(egg(o, v(0.0, 0.50, 0.10), v(0.325, 0.50, 0.40)), limb(o, v(0.0, 0.74, 0.02), v(0.04, 1.10, -0.16), 0.225, 0.075), 0.26)
+        let calm = soft(ui.clamp01(std.f32.sqrt(p.x * p.x + p.z * p.z) / 0.32))
+        let lap = 0.020 * std.f32.sin(o.y * 9.0 + std.f32.abs(o.x) * 14.0) + 0.014 * calm * std.f32.sin(ang * 9.0 + o.y * 6.0)
+        let near = soft(ui.clamp01(std.f32.sqrt(p.x * p.x + p.z * p.z) / 0.32))
+        let veil = limb(v(p.x * 0.80, p.y, p.z), v(0.0, 4.05, 0.02), v(0.0, 2.95, -0.04), 0.25, 0.50) + 0.05 * crease * crease * near
+        let shroud = bloodshot.sdf_smin_quad(bloodshot.sdf_smin_quad(dressed, veil, 0.22), crown + lap, 0.24)
+        let face = egg(o, v(0.0, 0.34, 0.46), v(0.235 + 0.02 * std.f32.sin(o.y * 7.0), 0.52, 0.56))
+        bloodshot.sdf_smax_quad(shroud, 0.0 - face, 0.035)
+    }
+}
+priv fn robe_mesh(tilt: f32) -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let r = bloodshot.sdf_mesh_field(Wraith { tilt }, bloodshot.SdfGrid { min: v(-1.45, -0.02, -1.05), max: v(1.45, 5.0, 1.35), nx: 210u32, ny: 330u32, nz: 170u32, lipschitz: 2.6 })?
+    let m = move r.mesh
+    bloodshot.sdf_recompute_normals(mut m, Wraith { tilt }, 0.006)
+    m
+}
+/// A hand that hangs from the wrist. The fingers have gone on growing.
+@derive(Copy)
+priv struct Hand {}
+/// Hemo-chan, after the sprite in site/requiem (MIT, Anomaly). A drop. Her curl is folded away under the hood. The belly has radius one.
+@derive(Copy)
+priv struct Hemo {}
+impl bloodshot.SdfField for Hemo {
+    fn dist(f: Hemo, p: bloodshot.V3) -> f32 {
+        let belly = egg(p, v(0.0, -0.12, 0.0), v(1.0, 0.88, 0.88))
+        let neck = limb(p, v(0.0, 0.30, 0.0), v(0.10, 0.98, -0.02), 0.66, 0.30)
+        bloodshot.sdf_smin_quad(belly, neck, 0.30)
+    }
+}
+/// Her own hood. Cloth a finger away from her all round, open at the face, falling to the floor.
+@derive(Copy)
+priv struct Cowl {}
+impl bloodshot.SdfField for Cowl {
+    fn dist(f: Cowl, p: bloodshot.V3) -> f32 {
+        let ang = std.f32.atan2(p.x, p.z)
+        let head = egg(p, v(0.0, -0.05, 0.02), v(1.26, 1.16, 1.34))
+        let peak = limb(p, v(0.0, 0.45, 0.02), v(0.06, 1.36, -0.16), 1.00, 0.34)
+        let tip = limb(p, v(0.06, 1.36, -0.16), v(0.30, 1.86, -0.62), 0.32, 0.10)
+        let hood = bloodshot.sdf_smin_quad(bloodshot.sdf_smin_quad(head, peak, 0.35), tip, 0.35)
+        // Creases run from the point down round the face.
+        let turn = std.f32.atan2(p.x, p.y + 1.9)
+        let pull = 1.0 - std.f32.abs(std.f32.sin(turn * 11.0 + 0.8 * std.f32.sin(p.z * 2.2) + 0.5))
+        let low = ui.clamp01((0.0 - p.y - 0.5) / 2.6)
+        let w = lerp(1.12, 1.95, std.f32.pow(low, 0.9))
+        let deep = lerp(1.05, 1.45, low)
+        let q = std.f32.sqrt((p.x / w) * (p.x / w) + (p.z / deep) * (p.z / deep))
+        let crease = 1.0 - std.f32.abs(std.f32.sin(ang * 6.0 + 0.9 * std.f32.sin(p.y * 1.3) + 0.4))
+        let gown = std.f32.max((q - 1.0) * deep + 0.26 * crease * crease * (0.25 + low), std.f32.max(p.y + 0.35, -3.3 - p.y))
+        let cloth = bloodshot.sdf_smin_quad(hood + 0.055 * pull * pull, gown, 0.60)
+        // A pointed opening, round at the chin, and hollow behind it.
+        let flat = v(p.x, p.y, 0.0)
+        let face = bloodshot.sdf_smin_quad(flat.distance(v(0.0, -0.16, 0.0)) - 0.90, limb(flat, v(0.0, 0.15, 0.0), v(0.03, 1.02, 0.0), 0.72, 0.10), 0.25)
+        let cut = std.f32.max(face, 0.10 - p.z)
+        let room = bloodshot.sdf_smin_quad(egg(p, v(0.0, -0.12, 0.0), v(1.09, 0.97, 0.97)), limb(p, v(0.0, 0.30, 0.10), v(0.04, 0.95, 0.06), 0.78, 0.36), 0.30)
+        bloodshot.sdf_smax_quad(bloodshot.sdf_smax_quad(cloth, 0.0 - cut, 0.07), 0.0 - room, 0.04)
+    }
+}
+priv fn cowl_mesh() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let r = bloodshot.sdf_mesh_field(Cowl {}, bloodshot.SdfGrid { min: v(-2.4, -3.45, -1.6), max: v(2.4, 2.2, 1.6), nx: 240u32, ny: 280u32, nz: 170u32, lipschitz: 2.4 })?
+    let m = move r.mesh
+    bloodshot.sdf_recompute_normals(mut m, Cowl {}, 0.008)
+    m
+}
+/// Her smile, bent round the belly.
+@derive(Copy)
+priv struct Smile {}
+impl bloodshot.SdfField for Smile {
+    fn dist(f: Smile, p: bloodshot.V3) -> f32 {
+        let best: f32 = 9.0
+        for i in 0..8 {
+            let a = (i.to_f32() / 4.0 - 1.0) * 0.115
+            let b = ((i + 1).to_f32() / 4.0 - 1.0) * 0.115
+            best = std.f32.min(best, limb(p, v(a, 4.6 * a * a, 0.0), v(b, 4.6 * b * b, 0.0), 0.021, 0.021))
+        }
+        best
+    }
+}
+priv fn hemo_mesh() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let r = bloodshot.sdf_mesh_field(Hemo {}, bloodshot.SdfGrid { min: v(-1.1, -1.1, -1.0), max: v(1.1, 1.6, 1.0), nx: 150u32, ny: 184u32, nz: 136u32, lipschitz: 1.4 })?
+    let m = move r.mesh
+    bloodshot.sdf_recompute_normals(mut m, Hemo {}, 0.004)
+    m
+}
+priv fn smile_mesh() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let r = bloodshot.sdf_mesh_field(Smile {}, bloodshot.SdfGrid { min: v(-0.16, -0.05, -0.04), max: v(0.16, 0.12, 0.04), nx: 128u32, ny: 68u32, nz: 32u32, lipschitz: 1.2 })?
+    let m = move r.mesh
+    bloodshot.sdf_recompute_normals(mut m, Smile {}, 0.001)
+    m
+}
+/// Front of the belly at a point on her face.
+priv fn skin(x: f32, y: f32) -> f32 {
+    let z: f32 = 1.4
+    for _ in 0..60 { z -= 0.7 * bloodshot.SdfField.dist(Hemo {}, v(x, y, z)) }
+    z
+}
+/// It was her the whole time. Two eyes in the dark, then the light.
+priv fn her(f: Film, mut s: bloodshot.Scene3D, t: f32) {
+    let stand = bloodshot.Transform3D.at(v(0.0, -0.95, TALL_Z))
+    let lean = stand.rotated_about(stand.x, 0.10)
+    let on = if t >= 55.75 { 1.0f32 } else { 0.0 }
+    let k: f32 = 0.225
+    let m = bloodshot.Transform3D { origin: lean.origin.add(lean.y.mul(3.74 * 1.1)).add(lean.z.mul(0.50 * 1.1)).add(lean.x.mul(0.02)), ..lean }
+    let spot: fn(bloodshot.Transform3D, f32, f32, f32) -> bloodshot.V3 = { q, x, y, out => q.origin.add(q.x.mul(x * 0.225)).add(q.y.mul(y * 0.225)).add(q.z.mul((skin(x, y) + out) * 0.225)) }
+    if on > 0.0 {
+        s.instance(f.cowl, m.scaled(k, k, k), bloodshot.Material3D { albedo: v(0.0085, 0.0070, 0.0070), roughness: 0.74, base_ior: 1.42, texture_strength: 0.35, texture_scale: 14.0 })
+        s.instance(f.hemo, m.scaled(k, k, k), bloodshot.Material3D { albedo: v(0.44, 0.016, 0.022), roughness: 0.34, base_ior: 1.40, clearcoat: 0.6, coat_roughness: 0.10, subsurface_radius: v(0.030, 0.003, 0.003) })
+        s.instance(f.smile, bloodshot.Transform3D { origin: spot(m, 0.0, -0.17, 0.0), ..m }.scaled(k, k, k), bloodshot.Material3D { albedo: v(0.012, 0.002, 0.003), roughness: 0.5 })
+        for side in [-1.0f32, 1.0] {
+            s.instance(f.eye, bloodshot.Transform3D { origin: spot(m, 0.52 * side, -0.17, -0.025), ..m }.rotated_about(m.y, 0.55 * side).scaled(1.05, 0.40, 0.28), bloodshot.Material3D { albedo: v(0.80, 0.30, 0.30), roughness: 0.7 })
+        }
+    }
+    let shut = blink(t, 57.22)
+    let open = 1.0 - 0.80 * shut
+    for side in [-1.0f32, 1.0] {
+        let lit = soft(u_at(t, 54560, 160)) * (1.0 - on)
+        if on <= 0.0 && lit <= 0.002 { continue }
+        let glow = v(1.7, 0.05, 0.03).mul(lit)
+        if shut > 0.80 {
+            // Shut, an eye is a curve, not a flat ball.
+            s.instance(f.smile, bloodshot.Transform3D { origin: spot(m, 0.31 * side, -0.075, 0.004), ..m }.rotated_about(m.y, 0.30 * side).scaled(k * 0.82, k * 0.80, k), bloodshot.Material3D { albedo: v(0.006, 0.003, 0.004), roughness: 0.35 })
+            continue
+        }
+        s.instance(f.eye, bloodshot.Transform3D { origin: spot(m, 0.31 * side, -0.02 - 0.05 * shut, 0.0), ..m }.rotated_about(m.y, 0.30 * side).scaled(0.68, 0.62 * open, 0.36), bloodshot.Material3D { albedo: v(0.006, 0.003, 0.004), roughness: 0.10, clearcoat: 1.0, coat_roughness: 0.03, emission: glow })
+    }
+    if on > 0.0 {
+        let up = v(0.0, 1.0, 0.0)
+        s.set_light_specular(1.0)
+        s.area_light(f.panel, m.origin.add(v(-0.62, 0.95, 1.35)), m.origin, up, 0.40, 0.40, v(44.0, 38.0, 31.0))
+        s.set_light_specular(0.3)
+        s.area_light(f.panel, m.origin.add(v(1.1, -0.2, 1.1)), m.origin, up, 0.8, 0.8, v(3.2, 2.2, 1.5))
+        s.set_light_specular(0.0)
+        s.area_light(f.panel, m.origin.add(v(1.5, 1.5, -1.9)), m.origin, up, 1.2, 1.8, v(230.0, 195.0, 153.0))
+        s.set_light_specular(1.0)
+    }
+}
+impl bloodshot.SdfField for Hand {
+    fn dist(f: Hand, p: bloodshot.V3) -> f32 {
+        let d = bloodshot.sdf_smin_quad(limb(p, v(0.0, 0.06, 0.0), v(0.0, -0.04, 0.0), 0.040, 0.040), egg(p, v(0.0, -0.14, 0.0), v(0.080, 0.15, 0.036)), 0.05)
+        for i in 0..4 {
+            let u = i.to_f32() - 1.5
+            let long = 1.0 - 0.07 * u * u
+            let a = v(0.040 * u, -0.24, 0.0)
+            let b = v(0.056 * u, -0.24 - 0.23 * long, 0.045)
+            let c = v(0.060 * u, -0.24 - 0.42 * long, 0.030)
+            let e = v(0.054 * u, -0.24 - 0.58 * long, -0.020)
+            d = bloodshot.sdf_smin_quad(d, limb(p, a, b, 0.019, 0.015), 0.022)
+            d = bloodshot.sdf_smin_quad(d, p.distance(b) - 0.021, 0.012)
+            d = bloodshot.sdf_smin_quad(d, limb(p, b, c, 0.015, 0.012), 0.010)
+            d = bloodshot.sdf_smin_quad(d, p.distance(c) - 0.016, 0.010)
+            d = bloodshot.sdf_smin_quad(d, limb(p, c, e, 0.012, 0.005), 0.008)
+        }
+        bloodshot.sdf_smin_quad(d, limb(p, v(0.060, -0.10, 0.01), v(0.125, -0.34, 0.06), 0.022, 0.009), 0.025)
+    }
+}
+priv fn hand_mesh() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let r = bloodshot.sdf_mesh_field(Hand {}, bloodshot.SdfGrid { min: v(-0.18, -0.90, -0.12), max: v(0.20, 0.38, 0.14), nx: 100u32, ny: 330u32, nz: 70u32, lipschitz: 1.6 })?
+    let m = move r.mesh
+    bloodshot.sdf_recompute_normals(mut m, Hand {}, 0.002)
+    m
+}
+/// One of them. The cloth takes almost no light, so you get an edge and little else.
+priv fn figure(f: Film, mut s: bloodshot.Scene3D, m: bloodshot.Transform3D, size: f32, kind: u64, here: f32) {
+    let tilt: f32 = if kind % 3 == 0 { 0.15 } else if kind % 3 == 1 { 1.0 } else { -0.8 }
+    let id = if kind % 3 == 0 { f.robe } else if kind % 3 == 1 { f.habit } else { f.stoop }
+    s.instance(id, m.scaled(size, size, size), bloodshot.Material3D { albedo: v(0.0065, 0.0055, 0.0055).mul(here), roughness: 0.78, base_ior: lerp(1.0, 1.42, here), texture_strength: 0.35, texture_scale: 7.0 })
+}
+
+/// A burned candle: sagging lip, runs of wax down the side, a melted foot.
+priv fn wax_mesh(i: u64) -> bloodshot.Mesh3D {
+    let tall = candle_h(i) + 0.6
+    let around: u64 = 200
+    let wall: u64 = 170
+    let rim: u64 = 12
+    let bowl: u64 = 22
+    let rows = wall + rim + bowl
+    let m = bloodshot.Mesh3D {}
+    for j in 0..(rows + 1) {
+        for k in 0..around {
+            let a = TAU * k.to_f32() / around.to_f32()
+            let c = std.f32.cos(a)
+            let s = std.f32.sin(a)
+            let phase = hash(i, 90) * TAU
+            let sag = 0.055 * std.f32.pow(0.5 + 0.5 * std.f32.sin(a + phase), 3.0) + 0.016 * std.f32.sin(3.0 * a + phase * 2.0)
+            let top = tall - sag
+            let y = if j <= wall { (top - 0.022) * j.to_f32() / wall.to_f32() } else { top }
+            let r = 0.206 + 0.016 * (grit(c * 1.6 + i.to_f32() * 7.0, s * 1.6 + y * 1.7) - 0.5) + 0.006 * (grit(c * 5.0 + 3.0, s * 5.0 + y * 6.0) - 0.5)
+            r += 0.075 * std.f32.exp(0.0 - y / 0.05) * (0.6 + 0.8 * grit(c * 2.0 + i.to_f32(), s * 2.0))
+            for d in 0..13 {
+                let n = i * 16 + d
+                let off = bloodshot.fract01((a - hash(n, 91) * TAU) / TAU + 0.5) - 0.5
+                let end = top - tall * (0.10 + 0.80 * hash(n, 92) * hash(n, 93))
+                let w = 0.020 + 0.022 * hash(n, 94)
+                let x = (off * TAU * 0.21 + 0.010 * std.f32.sin(y * 7.0 + n.to_f32())) / w
+                let bead = std.f32.exp(0.0 - (y - end - 0.02) * (y - end - 0.02) / 0.0011)
+                let on = soft(ui.clamp01((y - end + 0.024) / 0.03))
+                r += std.f32.exp(0.0 - x * x) * on * (0.013 + 0.015 * hash(n, 95) + 0.018 * bead)
+            }
+            let q = if j <= wall { v(c * r, y, s * r) } else if j <= wall + rim {
+                let b = 0.5 * TAU * (j - wall).to_f32() / rim.to_f32()
+                let rr = r - 0.022 + 0.022 * std.f32.cos(b)
+                v(c * rr, top - 0.022 + 0.022 * std.f32.sin(b), s * rr)
+            } else {
+                let u = (j - wall - rim).to_f32() / bowl.to_f32()
+                let rr = (r - 0.044) * (1.0 - u)
+                v(c * rr, lerp(top - 0.022, tall - 0.075, std.f32.sqrt(u)), s * rr)
+            }
+            m.positions.push(q)
+            m.normals.push(v(c, 0.0, s))
+            m.uvs.push(bloodshot.UV3D { u: 0.5, v: if j <= wall { ui.clamp01(1.0 - (tall - y) / 0.95) } else { 1.0 } })
+        }
+    }
+    for j in 0..rows {
+        for k in 0..around {
+            let a = (j * around + k).to_u32()
+            let b = (j * around + (k + 1) % around).to_u32()
+            let up = around.to_u32()
+            for q in [a, a + up, b, b, a + up, b + up] { m.indices.push(q) }
+        }
+    }
+    bloodshot.mesh_recompute_normals(mut m)
+    m
+}
+
+/// A dagger, point down. The point is the origin.
+priv fn blade_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let ring: fn(f32) -> [bloodshot.V3; 8] = { y =>
+        let w = 0.012 + 0.235 * std.f32.pow(ui.clamp01(y / 1.15), 0.72) + 0.02 * y
+        let d = 0.006 + 0.15 * w
+        let dip = lerp(1.0, 0.42, ui.clamp01((y - 0.30) / 0.3))
+        [v(0.0 - w, y, 0.0), v(-0.36 * w, y, d), v(0.0, y, d * dip), v(0.36 * w, y, d), v(w, y, 0.0), v(0.36 * w, y, 0.0 - d), v(0.0, y, 0.0 - d * dip), v(-0.36 * w, y, 0.0 - d)]
+    }
+    for j in 0..120 {
+        let lo = ring(3.6 * std.f32.pow(j.to_f32() / 120.0, 1.5))
+        let hi = ring(3.6 * std.f32.pow((j + 1).to_f32() / 120.0, 1.5))
+        for k in 0..8 {
+            let n = (k + 1) % 8
+            m.push_quad([lo[k], lo[n], hi[n], hi[k]], bloodshot.UV3D { u: 0.0, v: 0.0 }, bloodshot.UV3D { u: 1.0, v: 1.0 })
+        }
+    }
+    m.creased_normals(22.0)
+}
+
+/// Blood hanging in the fuller, gathering at the point.
+priv fn trail_mesh() -> bloodshot.Mesh3D {
+    let path: Vec<bloodshot.Profile3D> = []
+    for i in 0..121 {
+        let h = i.to_f32() / 120.0
+        let y = 1.75 * h
+        let r = (0.010 + 0.011 * grit(y * 5.0, 3.0)) * std.f32.sqrt(1.0 - h) * std.f32.sqrt(ui.clamp01(h / 0.03))
+        path.push(bloodshot.profile3d(if i == 0 { 0.0 } else { r }, y - 0.012))
+    }
+    bloodshot.Mesh3D.lathe(path.view_of(), 40)
+}
+
+priv const CROWN: u64 = 58
+
+/// The splash at one instant: a torn sheet with fingers, surfaced as one liquid.
+priv fn crown_mesh(frame: u64) -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let age = (0.012 + frame.to_f32() / 60.0) * 0.60
+    let bits: Vec<bloodshot.LiquidParticle> = []
+    for i in 0..3200 {
+        let a = hash(i, 51) * TAU
+        let s = std.f32.sqrt(hash(i, 52))
+        let finger = std.f32.pow(0.5 + 0.5 * std.f32.cos(a * 9.0 + 1.3 * std.f32.sin(a * 2.0)), 2.5)
+        let uneven = 0.85 + 0.3 * std.f32.sin(a * 1.0 + 0.8)
+        let y = s * (1.15 + 1.45 * finger * s) * uneven * age - 2.7 * age * age - 0.02
+        if y < -0.05 { continue }
+        let r = 0.17 + s * (0.42 + 0.50 * finger * s) * age * 1.25
+        let j = 0.004 * (hash(i, 53) - 0.5)
+        bits.push(bloodshot.LiquidParticle { position: v(std.f32.cos(a) * r + j, y, std.f32.sin(a) * r - j), radius: 0.015 })
+    }
+    if bits.len() < 20 { return bloodshot.Mesh3D {} }
+    let skin = bloodshot.surface_liquid(bits.view_of(), bloodshot.LiquidSurfaceOptions { voxel_size: 0.0105, smooth_radius: 0.044, isolated_neighbors: 1u32, smooth_iters: 3u32 })?
+    move skin.mesh
+}
+
+priv fn liquid(glow: f32) -> bloodshot.Material3D {
+    bloodshot.Material3D {
+        albedo: v(0.19, 0.0040, 0.0042), roughness: 0.30, base_ior: 1.38
+        clearcoat: 0.55, coat_roughness: 0.085, coat_ior: 1.36, texture_strength: 0.35, texture_scale: 3.0
+        subsurface_radius: v(0.030, 0.002, 0.002), print_color: v(0.20, 0.004, 0.005), print_mix: glow
+    }
+}
+
+priv fn wax_tone(h: f32) -> bloodshot.V3 { v(1.0, 0.70, 0.40).mul(0.95 * std.f32.pow(h, 3.2)) }
+
+/// Out of the dark above the frame, and all the way down.
+priv fn drop_y(t: f32) -> f32 { 0.08 + 3.0 * (1.0 - std.f32.pow(u_at(t, FALL, 2500), 1.35)) }
+/// The lens waits below, then falls with it.
+priv fn follow_y(t: f32) -> f32 { drop_y(t) - 0.80 * (1.0 - soft(u_at(t, FALL, 1300))) }
+
+priv fn crack(x: f32, z: f32) -> f32 {
+    let p = v(x, 0.0, z)
+    let best: f32 = 1.0
+    if p.length() < 1.1 { return best }
+    for c in 0..7 {
+        let deg = 360.0 * hash(c, 61)
+        let from = polar(deg, 3.1)
+        for k in 0..8 {
+            let n = c * 16 + k
+            deg += 11.0 * (hash(n, 62) - 0.5)
+            let to = polar(deg, 3.1 - (k + 1).to_f32() * (0.10 + 0.13 * hash(c, 63)))
+            let ab = to.sub(from)
+            let s = ui.clamp01(p.sub(from).dot(ab) / ab.dot(ab))
+            best = std.f32.min(best, p.distance(from.add(ab.mul(s))) - 0.012 * (1.0 - (k.to_f32() + s) / 8.0))
+            from = to
+        }
+    }
+    best
+}
+
+priv fn stone_y(x: f32, z: f32) -> f32 {
+    let r = std.f32.sqrt(x * x + z * z)
+    let nick = 0.012 * (grit(x * 11.0, z * 11.0) - 0.5)
+    let cut = soft(ui.clamp01(0.5 - (channel(x, z).d + nick * 0.5) / 0.034))
+    let tick = soft(ui.clamp01(0.5 - (engraving(x, z) + nick * 0.4) / 0.020))
+    let split = soft(ui.clamp01(0.5 - (crack(x, z) + nick * 0.6) / 0.014))
+    let pit = std.f32.pow(grit(x * 31.0 + 9.0, z * 31.0), 7.0)
+    let rough = 0.008 * grit(x * 2.6, z * 2.6) + 0.0026 * grit(x * 19.0, z * 19.0) + 0.0030 * grit(x * 57.0, z * 57.0) + 0.010 * pit
+    let lip = soft(ui.clamp01((r + nick * 3.0 - 3.0) / 0.12))
+    0.0 - DEPTH * cut - 0.03 * tick - 0.034 * split - rough - 0.9 * lip
+}
+
+priv const FINE: u64 = 1240
+priv fn fine_xz(i: u64) -> f32 { (i.to_f32() / FINE.to_f32() * 2.0 - 1.0) * HALF }
+
+/// The stone, with the dark of earlier nights still in it.
+priv fn altar(mut g: bloodshot.Geometry3D) -> bloodshot.MeshId fails { bloodshot.Error } {
+    let side = FINE + 1
+    let ys = Vec.with_capacity<f32>(side * side)
+    for j in 0..side { for i in 0..side { ys.push(stone_y(fine_xz(i), fine_xz(j))) } }
+    let m = bloodshot.Mesh3D {}
+    let paint = Vec.with_capacity<bloodshot.Paint3D>(side * side)
+    let cell = 2.0 * HALF / FINE.to_f32()
+    for j in 0..side {
+        for i in 0..side {
+            let l = ys[j * side + (if i > 0 { i - 1 } else { i })]
+            let r = ys[j * side + (if i < FINE { i + 1 } else { i })]
+            let b = ys[(if j > 0 { j - 1 } else { j }) * side + i]
+            let f = ys[(if j < FINE { j + 1 } else { j }) * side + i]
+            let x = fine_xz(i)
+            let z = fine_xz(j)
+            let at = v(x, ys[j * side + i], z)
+            m.positions.push(at)
+            m.normals.push(v(l - r, 2.0 * cell, b - f).unit())
+            m.uvs.push(bloodshot.UV3D { u: i.to_f32() / FINE.to_f32(), v: j.to_f32() / FINE.to_f32() })
+            let mottle = 0.62 + 0.26 * grit(x * 1.7, z * 1.7 + 5.0) + 0.22 * grit(x * 9.0, z * 9.0) - 0.12 * grit(x * 40.0, z * 40.0)
+            let near = std.f32.exp(0.0 - std.f32.max(channel(x, z).d, 0.0) / 0.11)
+            let old = ui.clamp01(near * (0.35 + 1.1 * grit(x * 5.0 + 2.0, z * 5.0)) + 0.9 * ui.clamp01(grit(x * 1.3 + 7.0, z * 1.3) * 2.4 - 1.5))
+            paint.push(bloodshot.Paint3D { tint: v(mottle, mottle, mottle).lerp(v(0.27, 0.10, 0.075), 0.80 * old).clamp(v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0)), source: at, roughness_delta: -0.18 * old })
+        }
+    }
+    for j in 0..FINE {
+        for i in 0..FINE {
+            if v(fine_xz(i), 0.0, fine_xz(j)).length() > 3.16 { continue }
+            let a = (j * side + i).to_u32()
+            let c = a + side.to_u32()
+            for q in [a, c, a + 1u32, a + 1u32, c, c + 1u32] { m.indices.push(q) }
+        }
+    }
+    g.painted_mesh(move m, paint.view_of())?
+}
+
+priv fn expose(f: Film, mut s: bloodshot.Scene3D, t: f32, t1: f32) {
+    let left = if t >= 60.0 { 1.0f32 } else { dusk(t) }
+    let lens: fn(f32) -> bloodshot.Camera3D = { x => bloodshot.Camera3D { anamorphic_squeeze: 1.45, cats_eye: 0.6, ..camera(x) } }
+    s.begin_shutter(lens(t), lens(t1), bloodshot.Trace3D {
+        spp: 48u32, bounces: 5u32, sample_key: .Some(613u64), denoise_passes: 2u32
+        environment: v(0.0026, 0.0027, 0.0028).mul(left), exposure: 1.9, firefly_limit: 8.0
+        air: bloodshot.Air3D { sigma_s: 0.0012, sigma_a: 0.010, g: 0.35, distance: 16.0, steps: 40u32, variation: 0.75, frequency: 0.42, time_s: 6.0 + film_at(t) * 0.55 }
+    })
+    if t >= 33.6 && t < 40.0 { return }
+    if t >= 60.0 {
+        looks(f, mut s, t, t1)
+        return
+    }
+    if t >= 54.0 {
+        her(f, mut s, t)
+        return
+    }
+    if t >= 50.0 {
+        frenzy(f, mut s, t, t1)
+        return
+    }
+    if t >= 40.0 {
+        vigil(f, mut s, t, t1)
+        return
+    }
+    // When only he is left there is no altar either.
+    let sink = 1.0 - soft(ui.clamp01((t - 31.25) / 1.0))
+    s.instance(f.stone, bloodshot.Transform3D {}, bloodshot.Material3D {
+        albedo: v(0.105, 0.098, 0.100).mul(sink), roughness: 0.66, base_ior: lerp(1.0, 1.5, sink)
+    })
+    s.instance(f.floor, bloodshot.Transform3D.at(v(0.0, -0.95, 0.0)), bloodshot.Material3D {
+        albedo: v(0.030, 0.027, 0.028), roughness: 0.50, texture_strength: 0.6, texture_scale: 0.8, wetness: if t >= 27.5 || t >= 5.0 && t < 10.0 { 0.0 } else { 0.62 }
+    })
+
+    // Those who came to watch.
+    let crowd = watchers(t)
+    for n in 0..crowd.len() {
+        let w = crowd[n]
+        let turn = std.f32.atan2(0.0 - w.at.x, 0.0 - w.at.z)
+        let breath = 0.012 * std.f32.sin(t * 1.5 + n.to_f32() * 1.9)
+        let stand = bloodshot.Transform3D.at(v(w.at.x, -0.95, w.at.z)).yaw(turn)
+        figure(f, mut s, stand.rotated_about(stand.x, w.lean + breath).rotated_about(stand.z, 0.010 * std.f32.sin(t * 0.7 + n.to_f32() * 2.3)), w.size, n + 1, sink)
+    }
+
+    // Blood in the channels.
+    let beat = if t >= 27.5 { 0.45 * std.f32.exp(-2.6 * (t - 27.5)) + 0.40 * (1.0 - left) * (1.0 - soft(ui.clamp01((t - 31.25) / 1.0))) } else { 0.0 }
+    if t >= 5.0 {
+        s.dynamic_instance(f.body, f.pool, (t.to_f64() * 1000000000.0).to_u64(), bloodshot.Transform3D {}, if t < 20.0 || chasing(t) { liquid(0.03 + beat) } else { bloodshot.Material3D { clearcoat: 0.0, roughness: 0.62, base_ior: 1.20, ..liquid(0.07 + beat) } })
+    }
+
+    if chasing(t) {
+        // A card low across the ring puts the wet back.
+        let a = nose(t)
+        s.set_light_specular(1.0)
+        s.area_light(f.panel, polar(a - 50.0, 3.6).add(v(0.0, 1.5, 0.0)), polar(a, SAT_R), v(0.0, 1.0, 0.0), 1.6, 0.5, v(20.0, 15.0, 11.0))
+        s.set_light_specular(0.35)
+    }
+    // The drop, then the crown.
+    if t >= 2.5 && t < 5.0 {
+        let pose: fn(f32) -> bloodshot.Transform3D = { x =>
+            let pull = 1.0 + 0.05 * std.f32.sin((x - 2.5) * 13.0) * std.f32.exp(-1.6 * (x - 2.5))
+            let side = 1.0 / std.f32.sqrt(pull)
+            bloodshot.Transform3D.at(v(0.0, drop_y(x) + 0.282 * (1.0 - pull), 0.0)).scaled(side, pull, side)
+        }
+        s.moving_instance(f.drop, pose(t), pose(t1), liquid(0.03))
+    }
+    if t >= 5.0 && t < 6.6 {
+        let step = ((t - 5.0) * 60.0 + 0.01).to_u64()
+        if step < f.crown.len() { match f.crown[step] { .Some(id) => s.instance(id, bloodshot.Transform3D {}, liquid(0.03)), .None => () } }
+        let age = (t - 5.0) * 0.60
+        let spray = bloodshot.SphereCloud3D {}
+        for i in 0..240 {
+            let a = hash(i, 31) * TAU
+            let out = 0.35 + 1.25 * hash(i, 32)
+            let lift = 1.2 + 1.9 * hash(i, 33)
+            let y = lift * age - 2.7 * age * age
+            if y < 0.0 { continue }
+            let r = 0.18 + out * age
+            spray.push_droplet(bloodshot.Droplet {
+                position: v(std.f32.cos(a) * r, y, std.f32.sin(a) * r), radius: 0.0025 + 0.013 * hash(i, 34) * hash(i, 35)
+                velocity: v(std.f32.cos(a) * out, lift - 5.4 * age, std.f32.sin(a) * out).mul((t1 - t) * 0.60)
+            })
+        }
+        s.sphere_cloud(spray, bloodshot.Transform3D {}, liquid(0.03))
+    }
+
+    if t < 5.0 || t >= 20.0 && t < 27.5 { tall_one(f, mut s, t) }
+    // What went up comes down on the last hit.
+    if t >= 28.08 && t < 28.35 { lifted(f, mut s, film_at(t), t1 - t) }
+
+    // Candles light the room and the air around them.
+    let eye = camera(t).eye
+    for i in 0..(CANDLES + EXTRAS) {
+        let big = i < CANDLES
+        let k: f32 = if big { 1.0 } else { 0.62 }
+        let shape = i % CANDLES
+        let at = if big { candle_at(i) } else { extra_at(i) }
+        let foot = v(at.x, -0.95, at.z)
+        let top = v(at.x, -0.95 + (candle_h(shape) + 0.6) * k, at.z)
+        let live = flicker(i, t) * lit(i, t)
+        let hidden = behind_type(t, top, foot)
+        if big && live > 0.004 {
+            s.point_light(f.panel, bloodshot.PointLight3D {
+                position: top.add(v(0.0, 0.24, 0.0)), intensity: v(3.5, 1.85, 0.80).mul(live), softening2: 0.03, radius: 0.05, specular_scale: 0.30, scatter: if hidden { 0.0 } else { 1.0 }
+            })
+        }
+        // Behind type the candle keeps its light and leaves the frame.
+        if hidden { continue }
+        if !big && v(at.x - eye.x, 0.0, at.z - eye.z).length() < 2.6 { continue }
+        let crowded = false
+        for w in watchers(t) { if v(at.x - w.at.x, 0.0, at.z - w.at.z).length() < 1.25 { crowded = true } }
+        if crowded { continue }
+        s.instance(f.waxes[shape], bloodshot.Transform3D.at(foot).yaw(hash(i, 9) * TAU).scaled(k, k, k), bloodshot.Material3D {
+            albedo: v(0.50, 0.42, 0.30).mul(sink), roughness: 0.55, texture_strength: 0.5, texture_scale: 6.0, subsurface_radius: v(0.10, 0.04, 0.016)
+            emission: v(0.26, 0.115, 0.042).mul(std.f32.max(live, 0.0001)), emissive_map: f.wax_map
+        })
+        let sway = 0.05 * std.f32.sin(film_at(t) * 2.3 + hash(i, 8) * TAU)
+        s.instance(f.wick, bloodshot.Transform3D.at(top.add(v(0.0, -0.05, 0.0))).scaled(k, k, k), bloodshot.Material3D { albedo: v(0.01, 0.01, 0.01), roughness: 0.9 })
+        if live < 0.02 { continue }
+        let size = std.f32.min(live, 1.0) * k
+        s.instance(f.flame, bloodshot.Transform3D.at(top.add(v(0.0, -0.01, 0.0))).rotated_about(v(0.0, 0.0, 1.0), sway).scaled(size, live * k, size), bloodshot.Material3D {
+            emission: v(4.2, 2.25, 0.62).mul(std.f32.min(live, 1.1)), emissive_map: f.flame_map, albedo: v(0.0, 0.0, 0.0), base_ior: 1.0
+        })
+    }
+
+    // One cold shaft from above, a cold rim behind, a little warmth in front.
+    let up = v(0.0, 1.0, 0.0)
+    let room = (if t < 0.0 { 0.12 } else { lerp(0.25, 1.0, soft(ui.clamp01((t + 0.6) / 1.6))) }) * left
+    if t >= 20.0 && t < 27.5 { s.set_light_specular(0.03) }
+    s.spot(f.panel, bloodshot.Spot3D { center: v(-2.2, 11.0, -4.6), aim: v(0.0, 0.0, 0.0), radiance: v(1150.0, 1150.0, 1060.0).mul(room), width: 0.35, height: 0.35, inner_deg: 7.0, outer_deg: 15.0, scatter: 0.25 })
+    // Moonlight behind the congregation draws the edges of the hoods.
+    if t < 0.0 {
+        s.area_light(f.panel, v(10.5, 6.5, 6.5), v(5.8, 2.6, 2.4), up, 2.0, 5.0, v(70.0, 74.0, 72.0).mul(soft(ui.clamp01((t + 2.0) / 1.6))))
+    } else {
+        if t >= 20.0 { s.set_light_specular(0.0) }
+        s.area_light(f.panel, v(-6.5, 8.5, -14.0), v(0.0, 2.8, -6.0), up, 5.0, 6.0, v(430.0, 450.0, 430.0).mul(room))
+        s.set_light_specular(0.0)
+    }
+    if t >= 2.5 && t < 5.0 {
+        // Two tall cards for the steel.
+        s.area_light(f.panel, v(-3.4, 3.6, 1.6), v(0.0, 3.1, 0.0), up, 0.7, 4.5, v(46.0, 54.0, 70.0))
+        s.area_light(f.panel, v(3.0, 3.7, -1.3), v(0.0, 3.1, 0.0), up, 0.5, 4.5, v(58.0, 38.0, 24.0))
+        s.area_light(f.panel, v(0.9, 5.6, 3.6), v(0.0, 3.2, 0.0), up, 2.4, 0.8, v(30.0, 30.0, 34.0))
+    }
+    s.area_light(f.panel, v(-3.5, 5.5, -7.5), v(0.0, 0.0, 0.0), up, 2.2, 5.5, v(62.0, 65.0, 62.0).mul(room))
+    s.set_light_specular(if t >= 20.0 && t < 27.5 { 0.04 } else { 0.35 })
+    s.area_light(f.panel, v(0.0, 7.5, -5.2), v(0.0, 0.0, -0.4), up, 7.0, 0.35, v(30.0, 28.0, 26.0).mul(left))
+    s.area_light(f.panel, v(4.5, 7.0, 4.0), v(0.0, 0.0, 0.0), up, 2.6, 2.6, v(30.0, 20.0, 13.0).mul((if t < 2.5 { 0.25 } else { 1.0 }) * room))
+}
+
+
+// ---- The finale: her name in the wall.
+priv const NX: u64 = 2160
+priv const NZ: u64 = 1260
+priv const PX: f32 = 180.0
+priv const WIDE: f32 = 12.0
+priv const TALL: f32 = 7.0
+priv const NAME_AT: f32 = 62.0833
+pub struct Name { stone: bloodshot.MeshId, run: Run, body: bloodshot.DynamicMesh3D }
+pub struct Run { priv at: Vec<bloodshot.V3>, priv edge: Vec<bloodshot.V3> }
+
+/// How far down the wall the blood has come. The last letter fills on the last chord. The drips go on.
+priv fn fallen(t: f32) -> f32 {
+    let x = std.f32.max(t - NAME_AT, 0.0)
+    if x < 4.6667 { let u = x / 4.6667
+        2.45 + 3.15 * (0.55 * u + 0.45 * u * (2.0 - u)) } else { 5.60 + 1.0 * (1.0 - std.f32.exp(-0.38 * (x - 4.6667))) }
+}
+priv fn film_of(y: f32, run: f32, t: f32) -> f32 {
+    let up = ui.clamp01((fallen(t) - run) / 0.34)
+    let wave = 0.006 * std.f32.exp(-1.6 * std.f32.max(fallen(t) - run, 0.0)) * std.f32.sin(run * 17.0 - t * 13.0)
+    lerp(-0.26, y, std.f32.sqrt(1.0 - (1.0 - up) * (1.0 - up))) + up * wave
+}
+impl bloodshot.PatchSource for Run {
+    fn sample_vertex(p: Run, i: u64, t_ns: u64) -> bloodshot.PatchVertex {
+        let t = bloodshot.secs(t_ns)
+        let at = p.at[i]
+        let e = p.edge[i]
+        let slope = std.f32.clamp((film_of(at.y, e.z + 0.01, t) - film_of(at.y, e.z - 0.01, t)) / 0.02, -2.0, 2.0)
+        bloodshot.PatchVertex { point: v(at.x, film_of(at.y, e.z, t), at.z), normal: v(e.x, 1.0, e.y - slope).unit() }
+    }
+}
+
+/// Cut the name, then find where blood would run into it and out of it.
+priv fn carve(mut g: bloodshot.Geometry3D) -> Name needs { bloodshot.TextHost } fails { bloodshot.Error } {
+    let clear = bloodshot.Rgba2D { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    let white = bloodshot.Rgba2D { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    let ink = bloodshot.Color2D.fill(NX.to_u32(), NZ.to_u32(), clear)
+    ink.draw_text("BLOODPACT", bloodshot.TextRasterOptions { size_px: 1.62 * PX, face: DISPLAY, align: .Center, x_px: 6.0 * PX, y_px: 2.35 * PX, tracking_em: 0.07 })?
+    let wet = bloodshot.Color2D.fill(NX.to_u32(), NZ.to_u32(), clear)
+    let trickle: fn(f32, f32, f32, f32, u64) -> Vec<(f32, f32, f32)> = { x, from, to, fat, k =>
+        let out: Vec<(f32, f32, f32)> = []
+        let steps = std.num.max<u64>((std.f32.abs(to - from) / 0.06).to_u64(), 2)
+        for i in 0..(steps + 1) {
+            let u = i.to_f32() / steps.to_f32()
+            let y = lerp(from, to, u)
+            let off = 0.055 * std.f32.sin(y * 2.3 + 9.0 * hash(k, 231)) + 0.030 * std.f32.sin(y * 5.9 + 20.0 * hash(k, 232))
+            let hold = 0.055 * std.f32.sin(from * 2.3 + 9.0 * hash(k, 231)) + 0.030 * std.f32.sin(from * 5.9 + 20.0 * hash(k, 232))
+            out.push((x + off - hold, y, fat * (0.85 + 0.30 * std.f32.sin(y * 3.1 + k.to_f32()))))
+        }
+        out
+    }
+    for k in 0..44 {
+        let x = 0.9 + 10.2 * (k.to_f32() + 0.7 * hash(k, 201)) / 44.0
+        let col = (x * PX).to_u64()
+        let first = NZ
+        let foot: u64 = 0
+        for j in 0..NZ { if ink.a[j * NX + col] > 0.6 { if first == NZ { first = j }
+            foot = j } }
+        if first == NZ { continue }
+        let fat = 0.030 + 0.034 * hash(k, 202)
+        if hash(k, 204) < -1.0 {
+            let path = trickle(x, first.to_f32() / PX + 0.05, 0.0, fat, k)
+            for i in 1..path.len() { let (ax, ay, w) = path[i - 1]
+                let (bx, by, _) = path[i]
+                wet.draw_line(bloodshot.pt2(ax * PX, ay * PX), bloodshot.pt2(bx * PX, by * PX), w * PX, white) }
+        }
+        if hash(k, 205) < -1.0 {
+            let top = foot.to_f32() / PX - 0.05
+            let end = std.f32.min(top + 0.25 + 1.7 * hash(k, 206) * hash(k, 207), 4.85)
+            let path = trickle(x, top, end, fat * 0.9, k + 50)
+            for i in 1..path.len() { let (ax, ay, w) = path[i - 1]
+                let (bx, by, _) = path[i]
+                wet.draw_line(bloodshot.pt2(ax * PX, ay * PX), bloodshot.pt2(bx * PX, by * PX), w * PX, white) }
+            let (ex, ey, _) = path[path.len() - 1]
+            wet.draw_line(bloodshot.pt2(ex * PX, (ey - 0.04) * PX), bloodshot.pt2(ex * PX, ey * PX), fat * 1.75 * PX, white)
+        }
+    }
+    let cut = bloodshot.Field2D.zeros(NX.to_u32(), NZ.to_u32())
+    let over = bloodshot.Field2D.zeros(NX.to_u32(), NZ.to_u32())
+    for i in 0..(NX * NZ) { cut.data[i] = ink.a[i]
+        over.data[i] = wet.a[i] }
+    let edge = cut.blur_gaussian(1.3, .Clamp)
+    let floor = cut.blur_gaussian(5.0, .Clamp)
+    let pool = cut.blur_gaussian(1.6, .Clamp)
+    let drip = over.blur_gaussian(2.4, .Clamp)
+    let n = bloodshot.Noise { seed: 8u32 }
+    let high: Vec<f32> = Vec.with_capacity<f32>(NX * NZ)
+    for j in 0..NZ { for i in 0..NX {
+        let k = j * NX + i
+        let x = i.to_f32() / PX
+        let z = j.to_f32() / PX
+        let pit = std.f32.max(n.fbm2(x * 5.0 + 31.0, z * 5.0, 3u32) - 0.40, 0.0)
+        let some = soft(ui.clamp01((n.fbm2(x * 0.35 + 40.0, z * 0.35, 2u32) - 0.08) / 0.15))
+        let vein = some * std.f32.max(0.0, 1.0 - std.f32.abs(n.fbm2(x * 0.42 + 7.0, z * 0.30 + 3.0, 5u32)) / 0.006)
+        let rough = 0.055 * n.fbm2(x * 0.6, z * 0.6, 3u32) + 0.010 * n.fbm2(x * 7.0, z * 7.0, 4u32) - 0.09 * pit - 0.0 * vein
+        let c = soft(ui.clamp01((edge.data[k] + 0.05 * n.fbm2(x * 16.0, z * 16.0, 2u32) - 0.30) / 0.42))
+        high.push(rough - 0.21 * c * (0.55 + 0.75 * floor.data[k]))
+    } }
+    let m = bloodshot.Mesh3D {}
+    let paint = Vec.with_capacity<bloodshot.Paint3D>(NX * NZ)
+    for j in 0..NZ { for i in 0..NX {
+        let k = j * NX + i
+        let at = v(i.to_f32() / PX - 0.5 * WIDE, high[k], j.to_f32() / PX - 0.5 * TALL)
+        m.positions.push(at)
+        let mottle = 0.80 + 0.35 * n.fbm2(at.x * 1.1, at.z * 1.1 + 9.0, 4u32)
+        paint.push(bloodshot.Paint3D { tint: v(mottle, mottle, mottle).lerp(v(0.10, 0.07, 0.07), soft(ui.clamp01((edge.data[k] - 0.35) / 0.45))).clamp(v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0)), source: at, roughness_delta: 0.0 })
+        let l = high[if i > 0 { k - 1 } else { k }]
+        let q = high[if i < NX - 1 { k + 1 } else { k }]
+        let u = high[if j > 0 { k - NX } else { k }]
+        let d = high[if j < NZ - 1 { k + NX } else { k }]
+        m.normals.push(v(l - q, 2.0 / PX, u - d).unit())
+        m.uvs.push(bloodshot.UV3D { u: i.to_f32() / NX.to_f32(), v: 1.0 - j.to_f32() / NZ.to_f32() })
+    } }
+    for j in 0..(NZ - 1) { for i in 0..(NX - 1) {
+        let a = (j * NX + i).to_u32()
+        let c = a + NX.to_u32()
+        for q in [a, c, a + 1u32, a + 1u32, c, c + 1u32] { m.indices.push(q) }
+    } }
+    let stone = g.painted_mesh(move m, paint.view_of())?
+    // In the letters it lies just under the face. Outside them it stands proud of the stone.
+    let smooth: Vec<f32> = Vec.with_capacity<f32>(NX * NZ)
+    for k in 0..(NX * NZ) {
+        let x = (k % NX).to_f32() / PX
+        let z = (k / NX).to_f32() / PX
+        let base = 0.055 * n.fbm2(x * 0.6, z * 0.6, 3u32)
+        let inside = 0.085 * std.f32.sqrt(ui.clamp01((pool.data[k] - 0.02) / 0.80)) - 0.078
+        let outside = 0.062 * std.f32.sqrt(ui.clamp01((drip.data[k] - 0.02) / 0.90)) - 0.020
+        smooth.push(base + (if drip.data[k] > 0.02 && outside > inside { outside } else { inside }))
+    }
+    let run = Run { at: [], edge: [] }
+    let rest = bloodshot.Mesh3D {}
+    let none = 4294967295u32
+    let seen = Vec.filled<u32>(NX * NZ, none)
+    for j in 1..(NZ - 2) { for i in 1..(NX - 2) {
+        let k = j * NX + i
+        if pool.data[k] < 0.02 && drip.data[k] < 0.02 { continue }
+        for q in [k, k + NX, k + 1, k + 1, k + NX, k + NX + 1] {
+            if seen[q] == none {
+                seen[q] = run.at.len().to_u32()
+                let x = (q % NX).to_f32() / PX
+                let z = (q / NX).to_f32() / PX
+                let p = v(x - 0.5 * WIDE, smooth[q], z - 0.5 * TALL)
+                run.at.push(p)
+                run.edge.push(v((smooth[q - 1] - smooth[q + 1]) * 0.5 * PX, (smooth[q - NX] - smooth[q + NX]) * 0.5 * PX, z + 0.085 * x + 0.55 * n.fbm2(x * 1.4, 4.0 + z * 0.25, 3u32)))
+                rest.positions.push(p)
+                rest.normals.push(v(0.0, 1.0, 0.0))
+                rest.uvs.push(bloodshot.UV3D { u: 0.0, v: 0.0 })
+            }
+            rest.indices.push(seen[q])
+        }
+    } }
+    let body = g.add_dynamic_mesh(move rest, false)?
+    Name { stone, run: move run, body }
+}
+
+/// The wall, the blood, and what rises off it.
+priv fn look(t: f32) -> u64 { 1u64 }
+/// Zero to one while the music climbs. Then what the last chord does.
+priv fn climb(t: f32) -> f32 { ui.clamp01((t - NAME_AT) / 4.6667) }
+priv fn blaze(t: f32) -> f32 { let b = t - NAME_AT - 4.6667
+    if b < 0.0 { 0.0 } else { ui.clamp01(b * 10.0) * (1.0 + 0.9 * std.f32.exp(-1.3 * b)) } }
+/// The channels fill: the package first, then the ring, home on the chord.
+priv fn filling(t: f32) -> u64 { let x = std.f32.max(t - NAME_AT, 0.0)
+    let at = if x < 2.0 { 5.06 + 2.1 * x } else { std.f32.min(21.2 + (x - 2.0) * 1.74, 26.4) }
+    (at.to_f64() * 1000000000.0).to_u64() }
+priv fn wake(t: f32, at: f32) -> f32 { let u = ui.clamp01((t - NAME_AT - at) / 0.45)
+    soft(u) * (1.0 + 0.3 * std.f32.exp(-4.0 * std.f32.max(t - NAME_AT - at - 0.3, 0.0)) * u) }
+/// Blood that gives its own light.
+/// Seconds since the hit.
+priv fn after(t: f32) -> f32 { t - NAME_AT - 4.6667 }
+/// The flames go out from the back of the room towards the stone.
+priv fn snuff(t: f32, ring: f32, i: u64) -> f32 { 1.0 - ui.clamp01((after(t) - 2.4 - (12.6 - ring) / 8.6 * 1.1 - 0.30 * hash(i, 421)) / 0.16) }
+priv fn gone(t: f32) -> f32 { soft(ui.clamp01((after(t) - 2.5) / 1.4)) }
+/// And then nothing.
+priv fn nightfall(t: f32) -> f32 { soft(ui.clamp01((after(t) - 4.75) / 0.6)) }
+priv fn burning(f: Film, k: f32) -> bloodshot.Material3D { bloodshot.Material3D { emission: v(8.5, 0.42, 0.16).mul(k), emissive_map: f.flame_map, roughness: 0.20, clearcoat: 0.8, coat_roughness: 0.05, ..liquid(0.05) } }
+/// The package, drawn in the air.
+@derive(Copy)
+priv struct Relic {}
+impl bloodshot.SdfField for Relic {
+    fn dist(f: Relic, p: bloodshot.V3) -> f32 {
+        let a = v(std.f32.abs(p.x), std.f32.abs(p.y), std.f32.abs(p.z))
+        let n = 0.022 * std.f32.sin(p.x * 7.0 + p.y * 3.0) * std.f32.sin(p.z * 6.0 + p.y * 5.0)
+        let e = std.f32.min(limb(a, v(0.0, 1.0, 1.0), v(1.0, 1.0, 1.0), 0.052, 0.10), std.f32.min(limb(a, v(1.0, 0.0, 1.0), v(1.0, 1.0, 1.0), 0.052, 0.10), limb(a, v(1.0, 1.0, 0.0), v(1.0, 1.0, 1.0), 0.052, 0.10)))
+        bloodshot.sdf_smin_quad(e, a.distance(v(1.0, 1.0, 1.0)) - 0.15, 0.12) + n
+    }
+}
+priv fn relic_mesh() -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let r = bloodshot.sdf_mesh_field(Relic {}, bloodshot.SdfGrid { min: v(-1.3, -1.3, -1.3), max: v(1.3, 1.3, 1.3), nx: 230u32, ny: 230u32, nz: 230u32, lipschitz: 1.5 })?
+    let m = move r.mesh
+    bloodshot.sdf_recompute_normals(mut m, Relic {}, 0.004)
+    m
+}
+/// A point on the rune, sharing the drops out by length.
+priv fn mark(i: u64) -> bloodshot.V3 {
+    let k = i % 3
+    let u = hash(i, 402)
+    let spoke = 30.0 + 120.0 * k.to_f32()
+    let pick = hash(i, 401)
+    if pick < 0.13 { polar(spoke, HEX_R * u) }
+    else if pick < 0.40 { polar(spoke, HEX_R).lerp(polar(spoke + (if hash(i, 403) < 0.5 { 60.0 } else { -60.0 }), HEX_R), u) }
+    else if pick < 0.49 { polar(sat_deg(k), lerp(HEX_R, SAT_R, u)) }
+    else if pick < 0.56 { polar(sat_deg(k), SAT_R).add(polar(360.0 * u, 0.19 * std.f32.sqrt(hash(i, 404)))) }
+    else if pick < 0.60 { polar(360.0 * u, 0.24 * std.f32.sqrt(hash(i, 404))) }
+    else { polar(360.0 * u, SAT_R) }
+}
+/// Where the blood has just got to. Drops land there and nowhere else.
+priv fn edge_of(run: f32, i: u64) -> bloodshot.V3 {
+    let k = i % 3
+    let spoke = 30.0 + 120.0 * k.to_f32()
+    if run < HEX_R { return polar(spoke, std.f32.max(run, 0.0)) }
+    if run < 2.0 * HEX_R { return polar(spoke, HEX_R).lerp(polar(spoke + (if hash(i, 403) < 0.5 { 60.0 } else { -60.0 }), HEX_R), (run - HEX_R) / HEX_R) }
+    let best = 2u64
+    for q in 0..3 {
+        let c = (i + q) % 3
+        let gone = run - 2.0 * HEX_R - sat_wait(c)
+        if gone > 0.0 && gone < SAT_R - HEX_R + 1.05 * SAT_R { best = c }
+    }
+    let gone = std.f32.max(run - 2.0 * HEX_R - sat_wait(best), 0.0)
+    if gone < SAT_R - HEX_R { return polar(sat_deg(best), HEX_R + gone) }
+    let off = std.f32.min((gone - SAT_R + HEX_R) / SAT_R * 360.0 / TAU, 60.0)
+    polar(sat_deg(best) + (if hash(i, 403) < 0.5 { off } else { 0.0 - off }), SAT_R)
+}
+priv fn lands(i: u64) -> f32 { 0.35 + 4.25 * hash(i, 405) }
+priv const HEAT: f32 = 0.52
+priv fn rise(f: Film, mut s: bloodshot.Scene3D, t: f32, t1: f32) {
+    let x = t - NAME_AT
+    let up = v(0.0, 1.0, 0.0)
+    let wet = bloodshot.Material3D { albedo: v(0.62, 0.010, 0.012), roughness: 0.10, clearcoat: 1.0, coat_roughness: 0.02, ..liquid(0.0) }
+    // Three streams, wound round the altar.
+    let path: fn(u64, f32) -> bloodshot.V3 = { i, w =>
+        let at = lands(i)
+        let u = ui.clamp01(1.0 - (at - (w - NAME_AT)) / 2.4)
+        let home = edge_of(front(bloodshot.secs(filling(NAME_AT + at))) - 0.05, i)
+        let w1 = 1.0 - u
+        let arm = TAU / 3.0 * (i % 3).to_f32() + 0.55 * at
+        let turn = arm + 3.6 * u + 0.16 * (hash(i, 406) - 0.5)
+        let rr = lerp(9.5, 2.7, std.f32.pow(u, 0.75)) + 0.75 * (hash(i, 407) - 0.5) * w1
+        let ring = v(std.f32.cos(turn) * rr, 1.45 + 1.4 * w1 * w1 + 0.55 * (hash(i, 408) - 0.5) * w1, std.f32.sin(turn) * rr)
+        // The last stretch is a dive.
+        let dive = soft(ui.clamp01((u - 0.80) / 0.20))
+        let p = ring.lerp(home, dive)
+        v(p.x, p.y + 0.35 * std.f32.sin(dive * 3.14159) - 0.03 * dive, p.z)
+    }
+    let burst: fn(u64, f32) -> bloodshot.V3 = { i, w =>
+        let b = std.f32.max(w - NAME_AT - 4.6667, 0.0)
+        let from = mark(i)
+        let a = std.f32.atan2(from.z, from.x) + 0.5 * (hash(i, 411) - 0.5)
+        let go = (0.4 + 3.4 * std.f32.pow(hash(i, 412), 1.6)) * (1.0 - std.f32.exp(-2.6 * b))
+        v(from.x + std.f32.cos(a) * go, std.f32.max((2.4 + 3.4 * hash(i, 413)) * b - 4.4 * b * b, -0.9), from.z + std.f32.sin(a) * go)
+    }
+    let drops = bloodshot.SphereCloud3D {}
+    let any: u64 = 0
+    if x < 4.6667 {
+        // The shine comes up slowly. This close, every ripple would sparkle.
+        let wetness = soft(ui.clamp01((x - 0.40) / 1.0))
+        let hot = burning(f, 0.10 + 0.14 * climb(t) + HEAT * (1.0 - soft(ui.clamp01(x / 1.2))))
+        let skin_of_blood = bloodshot.Material3D { roughness: lerp(0.85, 0.20, wetness), clearcoat: 0.8 * wetness, coat_roughness: lerp(0.40, 0.05, wetness), ..hot }
+        s.dynamic_instance(f.body, f.pool, filling(t), bloodshot.Transform3D {}, skin_of_blood)
+        for i in 0..5200 {
+            let wait = lands(i) - x
+            if wait < 0.0 || wait > 2.4 { continue }
+            let p = path(i, t)
+            let grown = soft(ui.clamp01((2.4 - wait) / 0.4))
+            drops.push_droplet(bloodshot.Droplet { position: p, radius: (0.016 + 0.046 * hash(i, 409) * hash(i, 410)) * grown + 0.001, velocity: path(i, t1).sub(p) })
+            any += 1
+        }
+    } else {
+        s.dynamic_instance(f.body, f.pool, 26400000000, bloodshot.Transform3D {}, burning(f, 0.00001 + (0.12 + 0.75 * blaze(t) * (1.0 - 0.45 * gone(t))) * (1.0 - nightfall(t))))
+        for i in 0..260 {
+            let p = burst(i, t)
+            if p.y < -0.6 { continue }
+            drops.push_droplet(bloodshot.Droplet { position: p, radius: 0.012 + 0.050 * std.f32.pow(hash(i, 414), 3.0), velocity: burst(i, t1).sub(p) })
+            any += 1
+        }
+    }
+    if any > 0 { s.sphere_cloud(drops, bloodshot.Transform3D {}, wet) }
+    let on = if x < 4.6667 { 1.5 } else { (0.5 + 1.0 * std.f32.exp(-3.0 * (x - 4.6667))) * (1.0 - 0.95 * gone(t)) * (1.0 - nightfall(t)) }
+    s.set_light_specular(1.0)
+    s.area_light(f.panel, v(-6.0, 7.0, -6.5), v(0.0, 0.8, 0.0), up, 1.6, 7.0, v(210.0, 200.0, 205.0).mul(on))
+    s.area_light(f.panel, v(6.5, 5.0, -4.0), v(0.0, 0.8, 0.0), up, 1.0, 6.0, v(190.0, 95.0, 48.0).mul(on))
+    // The hit lights the stone from inside.
+    s.set_light_specular(0.0)
+    if x >= 4.6667 { s.point_light(f.panel, bloodshot.PointLight3D { position: v(0.0, 1.1, 0.0), intensity: v(26.0, 1.6, 0.6).mul((std.f32.exp(-2.4 * (x - 4.6667)) + 0.12) * (1.0 - nightfall(t))), softening2: 0.2, radius: 0.3, specular_scale: 0.0, scatter: 1.0 }) }
+}
+priv fn looks(f: Film, mut s: bloodshot.Scene3D, t: f32, t1: f32) {
+    let k = look(t)
+    let up = v(0.0, 1.0, 0.0)
+    let upright: fn(bloodshot.V3, f32) -> bloodshot.Transform3D = { at, z => bloodshot.Transform3D { x: v(z, 0.0, 0.0), y: v(0.0, 0.0, z), z: v(0.0, 0.0 - z, 0.0), origin: at } }
+    let black = bloodshot.Material3D { albedo: v(0.020, 0.018, 0.019), roughness: 0.34, base_ior: 1.5, texture_strength: 0.35, texture_scale: 2.0 }
+    let full: u64 = 26400000000
+    let water: fn(f32) -> bloodshot.Material3D = { w => bloodshot.Material3D { albedo: v(0.010, 0.009, 0.010), roughness: 0.16, base_ior: 1.5, texture_strength: 0.5, texture_scale: 0.8, wetness: w } }
+    if k == 0 {
+        // A black stone standing in still water. The name burns in it.
+        s.instance(f.floor, bloodshot.Transform3D.at(v(0.0, -0.95, 0.0)), water(1.0))
+        s.instance(f.block, bloodshot.Transform3D.at(v(0.0, 2.55, -0.80)), black.clone())
+        s.instance(f.name.stone, upright(v(0.0, 3.3, 0.0), 1.0), black.clone())
+        s.dynamic_instance(f.name.body, f.name.run, (t.to_f64() * 1000000000.0).to_u64(), upright(v(0.0, 3.3, 0.0), 1.0), burning(f, 0.05 + 0.20 * climb(t) + 0.85 * blaze(t)))
+        for i in 0..26 { let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+            let x = side * (3.6 + 6.0 * hash(i, 301))
+            candle(f, mut s, i % 11, v(x, -0.95, 0.9 + 3.6 * hash(i, 302)), flicker(i, t) * wake(t, 0.55 * (std.f32.abs(x) - 3.6) + 0.5 * hash(i, 303)), if i < 10 { 0.30 } else { 0.0 }) }
+        s.set_light_specular(0.6)
+        s.area_light(f.panel, v(0.0, 13.0, -9.0), v(0.0, 4.0, -1.0), up, 16.0, 2.0, v(60.0, 64.0, 72.0))
+        s.spot(f.panel, bloodshot.Spot3D { center: v(-10.0, 15.0, -9.0), aim: v(0.0, 1.0, 0.0), radiance: v(5200.0, 5000.0, 5000.0), width: 0.6, height: 0.6, inner_deg: 14.0, outer_deg: 30.0, scatter: 1.4 })
+        s.set_light_specular(0.25)
+        s.area_light(f.panel, v(-9.0, 9.0, 10.0), v(0.0, 2.5, 0.0), up, 4.0, 4.0, v(60.0, 60.0, 66.0))
+        s.area_light(f.panel, v(0.0, 2.6, 1.2), v(0.0, -0.95, 2.6), up, 9.0, 0.8, v(14.0, 0.80, 0.30).mul(blaze(t)))
+    } else if k == 1 {
+        // From God's side. Hundreds of flames, one mark.
+        ground(f, mut s, 0.0)
+        slab(f, mut s, v(0.0, 0.0, 0.0))
+        rise(f, mut s, t, t1)
+        for i in 0..420 {
+            let ring = 4.0 + 8.6 * std.f32.sqrt((i.to_f32() + 0.5) / 420.0)
+            let at = polar(137.508 * i.to_f32(), ring + 0.25 * hash(i, 311))
+            if at.z > 2.6 && std.f32.abs(at.x) < 6.3 { continue }
+            candle(f, mut s, i % 11, v(at.x, -1.5, at.z), flicker(i, t) * wake(t, 0.52 * (ring - 4.0) + 0.35 * hash(i, 312)) * snuff(t, ring, i), if i % 11 == 0 { 0.40 } else { 0.0 })
+        }
+        s.set_light_specular(0.3)
+        s.spot(f.panel, bloodshot.Spot3D { center: v(-3.0, 14.0, -6.0), aim: v(0.0, 0.0, 0.0), radiance: v(900.0, 900.0, 900.0).mul((1.0 - 0.93 * gone(t)) * (1.0 - nightfall(t))), width: 0.35, height: 0.35, inner_deg: 9.0, outer_deg: 17.0, scatter: 0.3 })
+    } else if k == 2 {
+        // The name is the threshold. He is waiting on the far side of it.
+        s.instance(f.floor, bloodshot.Transform3D.at(v(0.0, -0.97, 0.0)), water(0.8))
+        let lie = bloodshot.Transform3D.at(v(0.0, -0.93, 0.0)).scaled(0.92, 1.0, 1.25)
+        s.instance(f.name.stone, lie, bloodshot.Material3D { albedo: v(0.030, 0.027, 0.028), roughness: 0.62, base_ior: 1.5, texture_strength: 0.5, texture_scale: 3.0 })
+        s.dynamic_instance(f.name.body, f.name.run, (t.to_f64() * 1000000000.0).to_u64(), lie, burning(f, 0.95))
+        for i in 0..22 { let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+            let row = (i / 2).to_f32()
+            candle(f, mut s, (i * 5) % 11, v(side * (6.0 - 0.18 * row + 0.3 * hash(i, 321)), -0.95, 2.6 - 1.25 * row), 0.9 + 0.2 * hash(i, 322), if i < 14 { 0.45 } else { 0.0 }) }
+        let him = bloodshot.Transform3D.at(v(0.0, -0.95, -6.5))
+        figure(f, mut s, him.rotated_about(him.x, 0.05), 1.18, 0, 1.0)
+        for side in [-1.0f32, 1.0] { s.instance(f.eye, bloodshot.Transform3D.at(v(0.075 * side, 3.62, -5.93)).scaled(1.15, 0.65, 0.6), bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), emission: v(16.0, 0.6, 0.25), base_ior: 1.0 }) }
+        s.set_light_specular(0.4)
+        s.area_light(f.panel, v(0.0, 7.5, -13.0), v(0.0, 2.5, -6.5), up, 9.0, 6.0, v(150.0, 157.0, 172.0))
+        s.spot(f.panel, bloodshot.Spot3D { center: v(0.0, 15.0, -15.0), aim: v(0.0, 0.0, -4.0), radiance: v(7000.0, 6900.0, 6900.0), width: 0.6, height: 0.6, inner_deg: 6.0, outer_deg: 13.0, scatter: 1.5 })
+    } else if k == 3 {
+        // Nothing else in the world. A package made of blood, turning.
+        let x = t - NAME_AT
+        let pose: fn(f32) -> bloodshot.Transform3D = { w => bloodshot.Transform3D.at(v(0.0, 0.42, 0.0)).yaw(0.785 - 1.5708 * (1.0 - soft(climb(w))) + 0.030 * std.f32.max(w - NAME_AT - 4.6667, 0.0)).rotated_about(v(1.0, 0.0, 0.0), 0.6155).scaled(0.92, 0.92, 0.92) }
+        let wet = bloodshot.Material3D { albedo: v(0.62, 0.010, 0.012), roughness: 0.10, clearcoat: 1.0, coat_roughness: 0.02, ..liquid(0.0) }
+        if x >= 4.6667 { s.instance(f.relic, pose(t), wet.clone()) }
+        let where: fn(u64, f32) -> bloodshot.V3 = { i, w =>
+            let y = w - NAME_AT
+            let q = bloodshot.Transform3D.at(v(0.0, 0.42, 0.0)).yaw(0.785 - 1.5708 * (1.0 - soft(climb(w)))).rotated_about(v(1.0, 0.0, 0.0), 0.6155).scaled(0.92, 0.92, 0.92)
+            let e = i % 12
+            let along = 2.0 * hash(i, 361) - 1.0
+            let a: f32 = if e % 2 == 0 { -1.0 } else { 1.0 }
+            let c: f32 = if (e / 2) % 2 == 0 { -1.0 } else { 1.0 }
+            let l = if e / 4 == 0 { v(along, a, c) } else if e / 4 == 1 { v(a, along, c) } else { v(a, c, along) }
+            let home = q.origin.add(q.x.mul(l.x)).add(q.y.mul(l.y)).add(q.z.mul(l.z))
+            let start = 3.0 * hash(i, 362)
+            let u = soft(ui.clamp01((y - start) / 1.55))
+            let turn = TAU * hash(i, 363) + 2.6 * (1.0 - u)
+            let far = 2.6 + 5.0 * hash(i, 364)
+            let off = v(std.f32.cos(turn) * far, 0.42 + 0.35 * std.f32.cos(turn) * far * 0.5 + 1.2 * (hash(i, 365) - 0.5), std.f32.sin(turn) * far)
+            off.lerp(home, u)
+        }
+        let ring: fn(u64, f32) -> bloodshot.V3 = { i, w =>
+            let b = std.f32.max(w - NAME_AT - 4.6667, 0.0)
+            let a = TAU * hash(i, 331) + 0.10 * b
+            let rr = 1.2 + (0.45 + 2.6 * std.f32.pow(hash(i, 332), 1.7)) * (1.0 - std.f32.exp(-3.2 * b)) + 0.05 * b
+            v(std.f32.cos(a) * rr, 0.42 + (hash(i, 333) - 0.5) * 0.42 * rr + 0.30 * std.f32.cos(a) * rr * 0.55, std.f32.sin(a) * rr)
+        }
+        let mist = bloodshot.SphereCloud3D {}
+        if x < 4.6667 { for i in 0..1700 {
+            let p = where(i, t)
+            mist.push_droplet(bloodshot.Droplet { position: p, radius: 0.018 + 0.045 * hash(i, 366) * hash(i, 367), velocity: where(i, t1).sub(p) })
+        } } else { for i in 0..900 {
+            let p = ring(i, t)
+            mist.push_droplet(bloodshot.Droplet { position: p, radius: 0.004 + 0.050 * std.f32.pow(hash(i, 334), 6.0), velocity: ring(i, t1).sub(p) })
+        } }
+        s.sphere_cloud(mist, bloodshot.Transform3D {}, wet)
+        let on = 0.35 + 0.25 * climb(t) + 0.45 * blaze(t)
+        s.set_light_specular(1.0)
+        s.area_light(f.panel, v(-5.0, 4.5, -4.0), v(0.0, 0.4, 0.0), up, 1.2, 7.0, v(520.0, 500.0, 520.0).mul(on))
+        s.area_light(f.panel, v(5.5, 1.0, -3.0), v(0.0, 0.4, 0.0), up, 0.8, 7.0, v(420.0, 200.0, 100.0).mul(on))
+        s.area_light(f.panel, v(0.5, 6.5, 2.5), v(0.0, 0.4, 0.0), up, 5.0, 0.6, v(260.0, 240.0, 220.0).mul(on))
+        s.area_light(f.panel, v(0.0, 0.5, 9.0), v(0.0, 0.4, 0.0), up, 4.0, 4.0, v(16.0, 15.0, 14.0).mul(on))
+    } else if k == 4 {
+        // The sun goes out. What is left of it is ours.
+        s.instance(f.floor, bloodshot.Transform3D.at(v(0.0, -0.95, 0.0)), bloodshot.Material3D { albedo: v(0.020, 0.018, 0.018), roughness: 0.9, base_ior: 1.0 })
+        s.instance(f.stone, upright(v(0.0, 4.6, -2.0), 1.05), black.clone())
+        s.dynamic_instance(f.body, f.pool, filling(t), upright(v(0.0, 4.6, -2.0), 1.05), burning(f, 0.05 + 0.25 * climb(t) + 0.80 * blaze(t)))
+        for i in 0..46 {
+            let u = i.to_f32() / 45.0
+            let z = 0.825 + 0.62 * u
+            let heat = 0.05 * climb(t) + 0.05 * climb(t) * climb(t) + 0.62 * blaze(t)
+            let glow = std.f32.pow(1.0 - u, 3.2)
+            s.instance(f.halo, bloodshot.Transform3D.at(v(0.0, 4.6, -2.4 - 0.01 * i.to_f32())).rotated_about(v(1.0, 0.0, 0.0), 1.5708).scaled(z, 1.0, z), bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), base_ior: 1.0, emission: v(15.0, 2.6 * glow + 0.4, 0.5).mul(std.f32.max((glow * glow + 0.05 * glow) * heat, 0.00001)) })
+        }
+        let embers = bloodshot.SphereCloud3D {}
+        let fly: fn(u64, f32) -> bloodshot.V3 = { i, w =>
+            let a = TAU * hash(i, 351)
+            let ray = std.f32.pow(0.5 + 0.5 * std.f32.sin(a * 9.0 + 3.0 * std.f32.sin(a * 4.0)), 2.0)
+            let life = 2.2 + 2.6 * hash(i, 355)
+            let age = bloodshot.fract01(w / life + hash(i, 352))
+            let rr = 3.42 + (1.2 + 4.4 * ray) * std.f32.pow(age, 0.8)
+            v(std.f32.cos(a + 0.12 * age) * rr, 4.6 + std.f32.sin(a + 0.12 * age) * rr, -2.2 + 2.0 * hash(i, 353))
+        }
+        for i in 0..1500 {
+            let life = 2.2 + 2.6 * hash(i, 355)
+            let age = bloodshot.fract01(t / life + hash(i, 352))
+            let size = (0.006 + 0.030 * std.f32.pow(hash(i, 354), 5.0)) * soft(ui.clamp01(age * 8.0)) * (1.0 - age) * std.f32.min(0.35 * climb(t) + blaze(t), 1.3)
+            if size < 0.0015 { continue }
+            let p = fly(i, t)
+            let away = v(p.x, p.y - 4.6, 0.0).unit()
+            embers.push_droplet(bloodshot.Droplet { position: p, radius: size, velocity: away.mul(1.6 * (t1 - t)) })
+        }
+        embers.push_droplet(bloodshot.Droplet { position: v(0.0, -50.0, 0.0), radius: 0.01, velocity: v(0.0, 0.0, 0.0) })
+        s.sphere_cloud(embers, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), base_ior: 1.0, emission: v(14.0, 3.4, 0.9) })
+    } else {
+        // Our lady of the native module.
+        her(f, mut s, 57.05)
+        s.dynamic_instance(f.body, f.pool, filling(t), upright(v(0.0, 3.17, -4.35), 0.285), burning(f, 1.1))
+        for i in 0..15 { let a = i.to_f32() - 7.0
+            if std.f32.abs(a) < 0.5 { continue }
+            let q = bloodshot.Transform3D.at(v((if a < 0.0 { -0.52 } else { 0.52 }) + 0.165 * a, 2.60 + 0.006 * a * a - 0.08 * hash(i, 341), -3.75 - 0.02 * a * a)).scaled(0.24, 0.24 + 0.10 * hash(i, 342), 0.24)
+            let shape = (i * 7) % 11
+            let tall = candle_h(shape) + 0.6
+            s.instance(f.waxes[shape], q, bloodshot.Material3D { albedo: v(0.50, 0.42, 0.30), roughness: 0.55, texture_strength: 0.5, texture_scale: 6.0, emission: v(0.26, 0.115, 0.042), emissive_map: f.wax_map })
+            let tip = q.origin.add(q.y.mul(tall))
+            s.instance(f.flame, bloodshot.Transform3D.at(tip).scaled(0.26, 0.30, 0.26), bloodshot.Material3D { emission: v(4.2, 2.25, 0.62), emissive_map: f.flame_map, albedo: v(0.0, 0.0, 0.0), base_ior: 1.0 })
+            if i % 3 == 0 { s.point_light(f.panel, bloodshot.PointLight3D { position: tip.add(v(0.0, 0.08, 0.05)), intensity: v(0.16, 0.085, 0.037), softening2: 0.003, radius: 0.02, specular_scale: 0.2, scatter: 0.0 }) }
+        }
+    }
+}
+priv fn finale(f: Film, mut s: bloodshot.Scene3D, t: f32, t1: f32) {
+    let x = t - NAME_AT
+    // It wakes as it fills. On the last chord it burns.
+    let burn = std.f32.max(x - 4.6667, 0.0)
+    let magic = 0.22 * soft(ui.clamp01(x / 4.6667)) + (if x >= 4.6667 { 0.30 + 1.30 * std.f32.exp(-1.2 * burn) } else { 0.0 }) * ui.clamp01(burn * 8.0)
+    let out = 1.0 - soft(ui.clamp01((x - 9.7) / 0.7))
+    let wall = bloodshot.Transform3D { x: v(1.0, 0.0, 0.0), y: v(0.0, 0.0, 1.0), z: v(0.0, -1.0, 0.0), origin: v(0.0, 3.5, 0.0) }
+    s.instance(f.name.stone, wall, bloodshot.Material3D { albedo: v(0.135, 0.124, 0.120), roughness: 0.62, base_ior: 1.5, texture_strength: 0.5, texture_scale: 3.0 })
+    s.dynamic_instance(f.name.body, f.name.run, (t.to_f64() * 1000000000.0).to_u64(), wall, bloodshot.Material3D { emission: v(8.5, 0.42, 0.16).mul(std.f32.max(magic * out, 0.0001)), emissive_map: f.flame_map, roughness: 0.20, clearcoat: 0.8, coat_roughness: 0.05, ..liquid(0.05) })
+    let row: [bloodshot.V3; 6] = [v(-5.15, -0.55, 1.5), v(-4.55, -0.95, 2.1), v(-5.5, -1.0, 2.5), v(5.2, -0.60, 1.4), v(4.65, -1.0, 2.0), v(5.55, -0.85, 2.6)]
+    let shapes: [u64; 6] = [2, 5, 7, 4, 2, 9]
+    for i in 0..6 { candle(f, mut s, shapes[i], row[i], flicker(i, t) * out, 0.55) }
+    // Embers. They come off the letters and turn slowly on the way up.
+    let gold = bloodshot.SphereCloud3D {}
+    let red = bloodshot.SphereCloud3D {}
+    let golds: u64 = 0
+    let reds: u64 = 0
+    let spot: fn(u64, f32) -> bloodshot.V3 = { i, q =>
+        let life = 3.2 + 3.0 * hash(i, 211)
+        let age = bloodshot.fract01(q / life + hash(i, 212)) * life
+        let turn = 0.9 * age + TAU * hash(i, 213)
+        let wide = 0.10 + 0.22 * age
+        v(-5.4 + 10.8 * hash(i, 214) + wide * std.f32.sin(turn), 2.6 + 2.2 * hash(i, 215) - 2.2 + (0.55 + 0.75 * hash(i, 216)) * age, 0.15 + 3.6 * hash(i, 217) * hash(i, 218) + 0.6 * wide * std.f32.cos(turn))
+    }
+    let many: u64 = 620
+    for i in 0..many {
+        let born = 4.4 * hash(i, 219)
+        let on = soft(ui.clamp01((x - (if i % 2 == 0 { born } else { 4.6667 + 0.5 * hash(i, 220) })) / 0.5)) * out
+        if on < 0.03 { continue }
+        let life = 3.2 + 3.0 * hash(i, 211)
+        let age = bloodshot.fract01(t / life + hash(i, 212))
+        let glow = soft(ui.clamp01(age / 0.12)) * (1.0 - soft(ui.clamp01((age - 0.6) / 0.4))) * (0.75 + 0.25 * std.f32.sin(t * 9.0 + 40.0 * hash(i, 221)))
+        let size = (0.005 + 0.030 * std.f32.pow(hash(i, 222), 7.0)) * on * glow
+        if size < 0.0015 { continue }
+        let p = spot(i, t)
+        if x > 4.6 && p.y < 2.15 && std.f32.abs(p.x) < 3.4 { continue }
+        let d = bloodshot.Droplet { position: p, radius: size, velocity: v(0.0, 2.4 * (t1 - t), 0.0) }
+        if i % 3 == 0 { gold.push_droplet(d)
+            golds += 1 } else { red.push_droplet(d)
+            reds += 1 }
+    }
+    if golds > 0 { s.sphere_cloud(gold, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), base_ior: 1.0, emission: v(9.0, 4.2, 1.1) }) }
+    if reds > 0 { s.sphere_cloud(red, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), base_ior: 1.0, emission: v(8.0, 0.55, 0.22) }) }
+    let up = v(0.0, 1.0, 0.0)
+    // A cold shaft rakes the wall from above. The candles warm its foot. The name lights the air in front of it.
+    let room = 1.0 - 0.62 * soft(ui.clamp01((x - 4.2) / 1.4))
+    s.set_light_specular(0.6)
+    s.spot(f.panel, bloodshot.Spot3D { center: v(-7.5, 12.0, 3.6), aim: v(0.4, 4.0, 0.0), radiance: v(2000.0, 1960.0, 1840.0).mul(out * room), width: 0.5, height: 0.5, inner_deg: 16.0, outer_deg: 34.0, scatter: 0.5 })
+    s.set_light_specular(1.0)
+    s.area_light(f.panel, v(1.5, 9.5, 5.5), v(0.0, 4.4, 0.0), up, 7.0, 0.5, v(62.0, 57.0, 54.0).mul(out))
+    s.set_light_specular(0.0)
+    s.area_light(f.panel, v(0.0, 4.5, 3.4), v(0.0, 4.5, 0.0), up, 9.0, 1.6, v(11.0, 0.80, 0.36).mul(magic * out))
+}
+
+/// Where a point on the stone lands on the 960 x 540 stage.
+priv fn on_stage(c: bloodshot.Camera3D, p: bloodshot.V3) -> bloodshot.V3 {
+    let ahead = c.target.sub(c.eye).unit()
+    let right = ahead.cross(v(0.0, 1.0, 0.0)).unit()
+    let up = right.cross(ahead)
+    let q = p.sub(c.eye)
+    let k = 270.0 / std.f32.tan(c.fov_y_deg * TAU / 720.0) / q.dot(ahead)
+    v(480.0 + q.dot(right) * k, 270.0 - q.dot(up) * k, 0.0)
+}
+
+priv fn behind_type(t: f32, top: bloodshot.V3, foot: bloodshot.V3) -> bool {
+    // The wide shot keeps its front clear.
+    if t >= 0.0 && t < 2.5 { return top.z > 1.6 }
+    if t >= 2.5 && t < 5.0 {
+        let a = on_stage(camera(4.8), top)
+        return a.y < 170.0 && a.x > 220.0 && a.x < 740.0
+    }
+    if t >= 15.0 && t < 20.0 {
+        let a = on_stage(camera(17.5), top)
+        return a.x < 505.0 && a.y < 312.0
+    }
+    if t < 20.0 { return false }
+    let lens = camera(if t < 27.5 { 23.75 } else { 29.5 })
+    let a = on_stage(lens, top)
+    let b = on_stage(lens, foot)
+    let left = std.f32.min(a.x, b.x)
+    if t < 27.5 { left < 500.0 && a.y < 230.0 || left < 740.0 && std.f32.max(a.x, b.x) > 500.0 && a.y < 160.0 } else { left < 560.0 }
+}
+
+
+/// A column of light, sampled along V. Row 0 of the picture is V = 1.
+priv fn ramp_map(mut g: bloodshot.Geometry3D, tone: fn(f32) -> bloodshot.V3) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let px: Vec<u8> = []
+    for j in 0..128 {
+        let c = tone(1.0 - (j.to_f32() + 0.5) / 128.0)
+        for _ in 0..4 {
+            px.push((ui.clamp01(c.x) * 255.0).to_u8())
+            px.push((ui.clamp01(c.y) * 255.0).to_u8())
+            px.push((ui.clamp01(c.z) * 255.0).to_u8())
+            px.push(255u8)
+        }
+    }
+    g.image(4u32, 128u32, px.view_of())?.clamp()
+}
+
+/// Dim and blue at the wick, bright in the belly, amber at the tip.
+priv fn flame_tone(h: f32) -> bloodshot.V3 {
+    let base = soft(ui.clamp01(h / 0.38))
+    let tip = soft(ui.clamp01((h - 0.55) / 0.45))
+    v(0.20, 0.15, 0.24).lerp(v(1.0, 0.95, 0.86), base).lerp(v(1.0, 0.66, 0.30), tip)
+}
+
+
+pub struct Film {
+    block: bloodshot.MeshId, relic: bloodshot.MeshId, halo: bloodshot.MeshId,
+    eye: bloodshot.MeshId, habit: bloodshot.MeshId, stoop: bloodshot.MeshId, hand: bloodshot.MeshId, hemo: bloodshot.MeshId, smile: bloodshot.MeshId, cowl: bloodshot.MeshId,
+    pub flame_map: bloodshot.Map3D, pub wax_map: bloodshot.Map3D
+    pub stone: bloodshot.MeshId, pub floor: bloodshot.MeshId, pub panel: bloodshot.MeshId
+    pub drop: bloodshot.MeshId, pub waxes: Vec<bloodshot.MeshId>, pub robe: bloodshot.MeshId, pub blade: bloodshot.MeshId, pub trail: bloodshot.MeshId, pub crown: Vec<Option<bloodshot.MeshId>>, pub flame: bloodshot.MeshId, pub wick: bloodshot.MeshId
+    pub pool: Pool, pub body: bloodshot.DynamicMesh3D, pub poster: bloodshot.FaceTable
+    pub code_w: f32, pub cmd_w: f32, pub labels: [f32; 3], pub heads: [f32; 1], mids: [f32; 3], name: Name
+}
+
+
+
+priv fn fade(t: f32, in_ms: u64, out_ms: u64) -> f32 { u_at(t, in_ms, 160) * (1.0 - u_at(t, out_ms, 160)) }
+/// Red belongs to the one line that matters. Everything else gets a quieter colour.
+priv fn hue(kind: u64) -> ui.Color {
+    if kind == 1 { ui.Color.srgb(204u8, 150u8, 206u8, 1.0) } else if kind == 2 { ui.Color.srgb(244u8, 186u8, 104u8, 1.0) } else if kind == 3 { ui.Color.srgb(136u8, 190u8, 200u8, 1.0) }
+    else if kind == 4 { ui.Color.srgb(170u8, 196u8, 132u8, 1.0) } else if kind == 5 { ui.Color.srgb(236u8, 158u8, 128u8, 1.0) } else if kind == 6 { ui.Color.srgb(158u8, 146u8, 136u8, 1.0) } else { BONE }
+}
+priv fn tint(c: ui.Color, a: f32) -> ui.Color { ui.Color { a: c.a * a, ..c } }
+
+@derive(Copy)
+priv struct Line { x: f32, y: f32, size: f32, face: u8, ink: ui.Color, from: u64, to: u64, track: f32 = 0.0 }
+
+priv fn say(mut v2: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: f32, key: str, text: str, q: Line) {
+    let a = fade(t, q.from, q.to)
+    if a <= 0.004 { return }
+    bloodshot.draw_text(mut v2, mut stage, key, text, bloodshot.TextSpec {
+        x: q.x, y: q.y + 14.0 * (1.0 - snap(t, q.from, 480)), size_pt: q.size, face: q.face, ink: tint(q.ink, a)
+    })
+}
+
+
+
+priv const H1: str = "Native code demands a sacrifice."
+priv const H3: str = "Make a pact."
+priv const H5: str = "One spell. Three vessels."
+priv const SCORE: str = "assets/local/bloodpact/score.wav"
+priv const TITLE: str = "Bloodpact"
+priv const MADE: str = "Native Node.js extensions."
+priv const HOME: str = "github.com/MylesBorins/bloodpact"
+priv const H4: str = "Conjure the bindings."
+priv const H6: str = "Bound by type."
+priv const H7: str = "Don’t block the ritual."
+priv const COUNTED: str = "10"
+priv const S1: str = "CI builds all three. npm install picks the right one."
+priv const S2: str = "Your users download the one that fits."
+priv const GET_CMD: str = "npm install my-addon"
+
+priv fn type_on(mut v2: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, f: Film, t: f32, key: str, text: str, q: Line) {
+    let now = (std.f32.max(t, 0.0) * 1000.0).to_u64()
+    let a = u_at(t, q.from + KEY_MS, 60) * (1.0 - u_at(t, q.to, 160))
+    if now < q.from + KEY_MS || a <= 0.004 { return }
+    bloodshot.draw_text(mut v2, mut stage, key, text[0..std.num.min<u64>((now - q.from) / KEY_MS, text.len)], bloodshot.TextSpec { x: q.x, y: q.y, size_pt: q.size, face: q.face, ink: tint(q.ink, a) })
+}
+
+impl bloodshot.Painter for Film {
+    fn draw(f: Film, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+        let t = piece(bloodshot.secs(sample.t_ns))
+        view.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v2 =>
+            let edge: f32 = 99.0
+            for i in 0..10 { if t < CUTS[9 - i] - 0.0005 { edge = CUTS[9 - i] } }
+            let set = set_at(t)
+            // The shutter never opens across a cut. Set time can run slower than film time.
+            let open = std.f32.max(std.f32.min(stage.shutter_s, edge - 0.002 - t), 0.0)
+            expose(f, mut stage.scene3d, set, set_at(t + open))
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                log_contrast: 1.20, bloom_threshold: 2.2, bloom_intensity: 0.022, bloom_radius_px: 16.0, halation_threshold: 2.0, halation_intensity: 0.075
+                grain: 0.056, grain_size_px: 2.6, grain_chroma: 0.30, vignette: 0.24, ca_px: 0.35, mtf_softness_px: 1.05, corner_softness_px: 1.1
+                gate_weave_px: 0.0, exposure_flicker: 0.022, toe_lift: 0.020, toe_warmth: 0.10, subtractive_sat: 0.42, print_warmth: -0.06, ..bloodshot.gpu.CinemaGrade.super16_grain()
+            }.with_grain_frame(1 + (sample.t_ns * 24) / 1000000000, 0))
+            // The same stock runs over the titles, so nothing sits clean on top of the picture.
+            let print = [bloodshot.gpu.LayerEffect.film_grain(bloodshot.gpu.FilmGrain { luma: 0.030, chroma: 0.006, size_px: 2.2, coarse: 0.45, shadows: 0.75, highlights: 1.0, seed: 71u32 }, (sample.t_ns * 24) / 1000000000)]
+            let head = Line { x: 0.0, y: 40.0, size: 54.0, track: 0.0, face: DISPLAY, ink: BONE, from: 0, to: 0 }
+            shout(mut v2, mut stage, f, t, "h1", H1, Line { x: 480.0 - f.heads[0] * 0.5, y: 448.0, size: 42.0, from: beat_ms(6) - 80, to: beat_ms(12) - 240, ..head })
+
+            // The command, typed.
+            let typing = beat_ms(18)
+            let gone = beat_ms(24) - 160
+            shout(mut v2, mut stage, f, t, "h3", H3, Line { x: 44.0, y: 26.0, from: beat_ms(17) - 80, to: gone, ..head })
+            let typed = fade(t, typing - 200, gone)
+            plate(mut v2, "term", ui.Rect.new(210.0, 424.0, 540.0, 60.0), typed)
+            command(mut v2, mut stage, f, t, "new", NEW_CMD, 234.0, 436.0, typing, typed)
+
+            // The function comes first. Then the one line that signs it. Then it answers.
+            let code = beat_ms(24)
+            let done = beat_ms(32) - 160
+            shout(mut v2, mut stage, f, t, "h4", H4, Line { x: 44.0, y: 30.0, from: code + 60, to: done, ..head })
+            plate(mut v2, "page", ui.Rect.new(44.0, 96.0, 872.0, 256.0), fade(t, code + 60, done))
+            let src = Line { x: 66.0, y: 0.0, size: 22.5, face: ui.FACE_MONO, ink: BONE, from: code + 120, to: done }
+            say(mut v2, mut stage, t, "f1", "thumbs/lib.blood", Line { y: 104.0, size: 18.0, ink: ASH, ..src })
+            type_on(mut v2, mut stage, f, t, "c1", "@derive(bloodpact.Export)", Line { y: 136.0, ink: RED, from: 14778, ..src })
+            for (at, word, kind) in [(0u64, "pub", 1u64), (4u64, "fn", 1u64), (7u64, "thumbnail", 2u64), (16u64, "(", 6u64), (17u64, "photo", 0u64), (22u64, ":", 6u64), (24u64, "[", 6u64), (25u64, "u8", 3u64), (27u64, "],", 6u64), (30u64, "size", 0u64), (34u64, ":", 6u64), (36u64, "u32", 3u64), (39u64, ")", 6u64), (41u64, "->", 6u64), (44u64, "Vec", 3u64), (47u64, "<", 6u64), (48u64, "u8", 3u64), (50u64, ">", 6u64)] { say(mut v2, mut stage, t, "b0_$at", word, Line { x: 66.0 + at.to_f32() * f.code_w * 22.5 / 24.0, ink: hue(kind), y: 166.0, ..src }) }
+            for (at, word, kind) in [(4u64, "fails", 1u64), (10u64, "{", 6u64), (12u64, "image", 0u64), (17u64, ".", 6u64), (18u64, "Error", 3u64), (24u64, "}", 6u64), (26u64, "{", 6u64)] { say(mut v2, mut stage, t, "b1_$at", word, Line { x: 66.0 + at.to_f32() * f.code_w * 22.5 / 24.0, ink: hue(kind), y: 196.0, ..src }) }
+            for (at, word, kind) in [(4u64, "let", 1u64), (8u64, "full", 0u64), (13u64, "=", 6u64), (15u64, "image", 0u64), (20u64, ".", 6u64), (21u64, "decode", 2u64), (27u64, "(", 6u64), (28u64, "photo", 0u64), (33u64, ",", 6u64), (35u64, "image", 0u64), (40u64, ".", 6u64), (41u64, "Caps", 3u64), (45u64, ".", 6u64), (46u64, "default", 2u64), (53u64, "())?", 6u64)] { say(mut v2, mut stage, t, "b2_$at", word, Line { x: 66.0 + at.to_f32() * f.code_w * 22.5 / 24.0, ink: hue(kind), y: 226.0, ..src }) }
+            for (at, word, kind) in [(4u64, "let", 1u64), (8u64, "small", 0u64), (14u64, "=", 6u64), (16u64, "image", 0u64), (21u64, ".", 6u64), (22u64, "resample", 2u64), (30u64, "(", 6u64), (31u64, "full", 0u64), (35u64, ",", 6u64), (37u64, "size", 0u64), (41u64, ",", 6u64), (43u64, "size", 0u64), (47u64, ",", 6u64), (49u64, ".", 6u64), (50u64, "Lanczos", 3u64), (57u64, ")?", 6u64)] { say(mut v2, mut stage, t, "b3_$at", word, Line { x: 66.0 + at.to_f32() * f.code_w * 22.5 / 24.0, ink: hue(kind), y: 256.0, ..src }) }
+            for (at, word, kind) in [(4u64, "image", 0u64), (9u64, ".", 6u64), (10u64, "png_encode", 2u64), (20u64, "(", 6u64), (21u64, "small", 0u64), (26u64, ")?", 6u64)] { say(mut v2, mut stage, t, "b4_$at", word, Line { x: 66.0 + at.to_f32() * f.code_w * 22.5 / 24.0, ink: hue(kind), y: 286.0, ..src }) }
+            for (at, word, kind) in [(0u64, "}", 6u64)] { say(mut v2, mut stage, t, "b5_$at", word, Line { x: 66.0 + at.to_f32() * f.code_w * 22.5 / 24.0, ink: hue(kind), y: 316.0, ..src }) }
+            plate(mut v2, "call", ui.Rect.new(44.0, 366.0, 872.0, 138.0), fade(t, 16273, done))
+            let js = Line { from: 16333, ..src }
+            say(mut v2, mut stage, t, "f2", "app.mjs", Line { y: 374.0, size: 18.0, ink: ASH, ..js })
+            for (at, word, kind) in [(0u64, "import", 1u64), (7u64, "{", 6u64), (9u64, "thumbnail", 2u64), (19u64, "}", 6u64), (21u64, "from", 1u64), (26u64, "\"thumbs\"", 4u64), (34u64, ";", 6u64)] { say(mut v2, mut stage, t, "j1_$at", word, Line { x: 66.0 + at.to_f32() * f.code_w * 22.5 / 24.0, ink: hue(kind), y: 406.0, ..js }) }
+            for (at, word, kind) in [(0u64, "writeFileSync", 2u64), (13u64, "(", 6u64), (14u64, "\"thumb.png\"", 4u64), (25u64, ",", 6u64), (27u64, "thumbnail", 2u64), (36u64, "(", 6u64), (37u64, "photo", 0u64), (42u64, ",", 6u64), (44u64, "256", 5u64), (47u64, "));", 6u64)] { say(mut v2, mut stage, t, "j2_$at", word, Line { x: 66.0 + at.to_f32() * f.code_w * 22.5 / 24.0, ink: hue(kind), y: 436.0, ..js }) }
+            say(mut v2, mut stage, t, "j3", "thumb.png  256 x 256", Line { y: 468.0, ink: GOLD, from: 17111, ..src })
+
+            // One addon goes out as three binaries. Each name arrives with the blood.
+            let over = beat_ms(44) - 160
+            shout(mut v2, mut stage, f, t, "h5", H5, Line { x: 44.0, y: 30.0, from: beat_ms(32), to: over, ..head })
+            shout(mut v2, mut stage, f, t, "s1", S1, Line { x: 46.0, y: 96.0, size: 27.0, from: beat_ms(34) - 80, to: over, ..head })
+            let names: [str; 3] = ["macOS arm64", "Linux x64", "Linux arm64"]
+            if t > 20.0 && t < 25.66 {
+                for k in 0..3 {
+                    let p = on_stage(camera(set), polar(sat_deg(k), SAT_R))
+                    let x = if k == 2 { p.x + 34.0 } else { p.x - f.labels[k] - 34.0 + (if k == 1 { 14.0 } else { 0.0 }) }
+                    shout(mut v2, mut stage, f, t, "p$k", names[k], Line { x, y: p.y - 18.0 + (if k == 1 { 30.0 } else { 0.0 }), size: 27.0, from: beat_ms(36 + 2 * k) - 40, to: over, ..head })
+                }
+            }
+
+            if t >= CUTS[8] {
+                let k = look(set)
+                let left = 1.0 - soft(ui.clamp01((after(set) - 4.75) / 0.6))
+                let last = Line { x: 0.0, y: 0.0, size: 30.0, face: DISPLAY, ink: tint(BONE, left), from: beat_ms(65), to: LENGTH + 900 }
+                if k == 1 || k == 3 || k == 4 || k == 5 { shout(mut v2, mut stage, f, t, "n", "BLOODPACT", Line { x: 480.0 - set_width(f.poster, "BLOODPACT", 62.0, 0.16) * 0.5, y: 336.0, size: 62.0, track: 0.16, from: beat_ms(64), ..last }) }
+                shout(mut v2, mut stage, f, t, "e2", MADE, Line { x: 480.0 - f.poster.advance(MADE, 26.0) * 0.5, y: 418.0, size: 26.0, ..last })
+                say(mut v2, mut stage, t, "e4", NEW_CMD, Line { x: 480.0 - f.mids[1] * 0.42, y: 453.0, size: 21.0, face: ui.FACE_MONO, ink: tint(GOLD, left), from: beat_ms(66), ..last })
+                shout(mut v2, mut stage, f, t, "e6", "Written in Blood.", Line { x: 480.0 - f.poster.advance("Written in Blood.", 23.0) * 0.5, y: 494.0, size: 23.0, ink: tint(RED, 1.0 - soft(ui.clamp01((after(set) - 5.0) / 0.5))), from: beat_ms(67), ..last })
+            }
+            stage.adjust(v2, ui.Color.srgb(0u8, 0u8, 0u8, 0.0), print)
+        }
+    }
+}
+
+priv fn shout(mut v2: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, f: Film, t: f32, key: str, text: str, q: Line) {
+    let a = soft(u_at(t, q.from, 260)) * (1.0 - u_at(t, q.to, 160))
+    if a <= 0.004 { return }
+    f.poster.type_line(mut v2, mut stage, key, text, bloodshot.StyledTextSpec { x: q.x, y: q.y, style: bloodshot.TypeStyle.new(q.size, DISPLAY, tint(q.ink, a)).tracking(q.track) })
+}
+
+priv fn set_width(p: bloodshot.FaceTable, text: str, size: f32, track: f32) -> f32 { p.advance(text, size) + (text.len - 1).to_f32() * track * size }
+
+/// A prompt that types itself.
+priv fn command(mut v2: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, f: Film, t: f32, key: str, text: str, x: f32, y: f32, from: u64, a: f32) {
+    if a <= 0.01 { return }
+    let now = (std.f32.max(t, 0.0) * 1000.0).to_u64()
+    let n = std.num.min<u64>((if now > from { now - from } else { 0u64 }) / KEY_MS, text.len)
+    let mono = bloodshot.TextSpec { y, size_pt: 27.0, face: ui.FACE_MONO }
+    bloodshot.draw_text(mut v2, mut stage, "${key}_ps", "$", bloodshot.TextSpec { x, ink: tint(RED, a), ..mono })
+    if n > 0 { bloodshot.draw_text(mut v2, mut stage, "${key}_cmd", text[0..n], bloodshot.TextSpec { x: x + f.cmd_w * 2.0, ink: tint(BONE, a * u_at(t, from + KEY_MS, 60)), ..mono }) }
+}
+
+priv fn plate(mut v2: ui.View<bloodshot.PreviewMsg>, key: str, r: ui.Rect, a: f32) {
+    if a <= 0.004 { return }
+    let _ = bloodshot.draw_panel(mut v2, key, r, bloodshot.PanelSpec { radius: 0.0, fill: tint(PIT, 0.90 * a) })
+}
+
+
+
+
+
+
+priv fn build(path: str) -> bloodshot.Scene<Film> needs { std.sys.Fs, bloodshot.Host, bloodshot.TextHost, std.tasks.Tasks } fails { bloodshot.Error } {
+    if !bloodshot.register_font_file(FACE, DISPLAY) { fail bloodshot.err(.Io, "missing IM Fell Double Pica") }
+    let g = bloodshot.Geometry3D {}
+    let flame_map = ramp_map(mut g, flame_tone)?
+    let wax_map = ramp_map(mut g, wax_tone)?
+    // A teardrop: full near the base, drawn out to the tip.
+    let outline: Vec<bloodshot.Profile3D> = []
+    for i in 0..41 {
+        let h = i.to_f32() / 40.0
+        outline.push(bloodshot.profile3d(0.105 * std.f32.pow(h, 0.62) * std.f32.pow(1.0 - h, 1.05), h * 0.36))
+    }
+    // The drop, from its round foot to its point.
+    let tear: Vec<bloodshot.Profile3D> = []
+    for i in 0..97 {
+        let a = 0.5 * TAU * (1.0 - i.to_f32() / 96.0)
+        let r = 0.186 * std.f32.max(std.f32.sin(a), 0.0) * std.f32.pow(std.f32.max(std.f32.sin(0.5 * a), 0.0), 1.5)
+        tear.push(bloodshot.profile3d(if i == 0 || i == 96 { 0.0 } else { r }, 0.0735 + 0.2085 * std.f32.cos(a)))
+    }
+    let bead: Vec<bloodshot.Profile3D> = []
+    for i in 0..17 {
+        let a = 0.5 * TAU * (1.0 - i.to_f32() / 16.0)
+        bead.push(bloodshot.profile3d(if i == 0 || i == 16 { 0.0 } else { 0.030 * std.f32.sin(a) }, 0.042 * std.f32.cos(a)))
+    }
+    let p: fn(f32, f32) -> bloodshot.Profile3D = { r, h => bloodshot.profile3d(r, h) }
+    let poster = match bloodshot.FaceTable.measure(DISPLAY) { .Some(q) => q, .None => fail bloodshot.err(.Io, "could not measure IM Fell Double Pica") }
+    let (pool, body) = pour(mut g)?
+    let waxes: Vec<bloodshot.MeshId> = []
+    for i in 0..CANDLES { waxes.push(g.add(wax_mesh(i))) }
+    let crown: Vec<Option<bloodshot.MeshId>> = []
+    for i in 0..CROWN {
+        let m = crown_mesh(i)?
+        crown.push(if m.positions.len() > 0 { .Some(g.add(move m)) } else { .None })
+    }
+    let film = Film {
+        stone: altar(mut g)?, waxes: move waxes, crown: move crown, robe: g.add(robe_mesh(0.15)?), habit: g.add(robe_mesh(1.0)?), stoop: g.add(robe_mesh(-0.8)?), blade: g.add(blade_mesh()), trail: g.add(trail_mesh()), panel: g.add(bloodshot.Mesh3D.panel())
+        floor: g.add(bloodshot.Mesh3D.slab_segs(v(80.0, 0.02, 80.0), 0.0, 0))
+        drop: g.add(bloodshot.Mesh3D.lathe(tear.view_of(), 160))
+        flame: g.add(bloodshot.Mesh3D.lathe(outline.view_of(), 64)), flame_map, wax_map
+        hand: g.add(hand_mesh()?), hemo: g.add(hemo_mesh()?), smile: g.add(smile_mesh()?), cowl: g.add(cowl_mesh()?), eye: g.add(bloodshot.Mesh3D.lathe(bead.view_of(), 24))
+        wick: g.add(bloodshot.Mesh3D.lathe([p(0.0, -0.06), p(0.009, -0.06), p(0.008, 0.08), p(0.0, 0.082)], 10))
+        pool: move pool, body
+        code_w: bloodshot.exact_advance("0", 24.0, ui.FACE_MONO)
+        cmd_w: bloodshot.exact_advance("0", 27.0, ui.FACE_MONO)
+        labels: [poster.advance("macOS arm64", 27.0), poster.advance("Linux x64", 27.0), poster.advance("Linux arm64", 27.0)]
+        heads: [set_width(poster, H1, 42.0, 0.0)], mids: [poster.advance(MADE, 30.0), bloodshot.exact_advance(NEW_CMD, 25.0, ui.FACE_MONO), bloodshot.exact_advance(HOME, 18.0, ui.FACE_MEDIUM)]
+        block: g.add(bloodshot.Mesh3D.slab_segs(v(12.0, 7.0, 1.5), 0.02, 2)), relic: g.add(relic_mesh()?), halo: g.add(bloodshot.Mesh3D.lathe([p(4.02, -0.03), p(4.10, 0.0), p(4.02, 0.03), p(3.98, 0.0), p(4.02, -0.03)], 256))
+        name: carve(mut g)?, poster: move poster
+    }
+    let seq = bloodshot.Seq.new()
+    for (at, name) in [(0u64, "Dark"), (4u64, "Altar"), (12u64, "Drop"), (16u64, "Pact"), (24u64, "Sign"), (36u64, "Ship"), (48u64, "Hood"), (52u64, "Her"), (60u64, "Name"), (68u64, "Home")] {
+        seq.seek(bloodshot.ms(beat_ms(at)))
+        let _ = seq.beat(name)
+    }
+    seq.seek(bloodshot.ms(LENGTH + 2334))
+    bloodshot.Scene<Film> {
+        title: "Bloodpact", duration_ns: bloodshot.ms(LENGTH + 2334), rig: move film, geometry: move g
+        spec: bloodshot.CanvasSpec { deep: true, ..bloodshot.CanvasSpec.hd1080p60() }, tl: seq.compile_timeline()?
+        cuts: [bloodshot.ms(beat_ms(4)), bloodshot.ms(beat_ms(12)), bloodshot.ms(beat_ms(16)), bloodshot.ms(beat_ms(24)), bloodshot.ms(beat_ms(36)), bloodshot.ms(beat_ms(48)), bloodshot.ms(beat_ms(52)), bloodshot.ms(beat_ms(57)), bloodshot.ms(beat_ms(60))]
+        fonts: [bloodshot.FontSpec { slot: DISPLAY, spec: FACE }], auto_glide: true, audio: [bloodshot.AudioClip.single(path)]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks, bloodshot.FilmHost } {
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            params.apply_cli_overrides()?
+            match params.finish()? {
+                .Some(opts) => bloodshot.run_scene_cli(build(SCORE)?, opts)
+                .None => 0u8
+            }
+        } catch {
+            e => { std.sys.Stdio.eprintln("Bloodpact: ${e.detail}"); 1u8 }
+        }
+    }
+}
