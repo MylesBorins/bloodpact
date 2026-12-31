@@ -4,7 +4,7 @@
   "description": "Idiomatic Node-API (N-API) bindings and CLI for writing native Node.js extensions in Blood",
   "type": "module",
   "bin": {
-    "bloodpact": "./bin/bloodpact.mjs"
+    "bloodpact": "bin/bloodpact.mjs"
   },
   "files": [
     "bin",

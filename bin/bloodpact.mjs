@@ -83,9 +83,10 @@ function layersFor(fn, sigs, defaultOf) {
     const preferred = defaultOf(service);
     const layer = (preferred && resolve(preferred, service, layers)) ?? `${service}.Live`;
     if (found.has(layer)) return;
-    if (!layers.has(layer)) throw new Error(`'${user}' needs '${need}', but there is no layer '${layer}'`);
+    const instead = `Remove it from \`needs\` and choose a layer inside '${fn.name}': \`provide { ... } { ... }\`.`;
+    if (!layers.has(layer)) throw new Error(`'${user}' needs '${need}', but there is no layer '${layer}'. ${instead}`);
     if (layers.get(layer).includes(`${layer}(`)) {
-      throw new Error(`'${user}' needs '${need}', but its layer '${layer}' takes parameters, which bloodpact cannot supply`);
+      throw new Error(`'${user}' needs '${need}', but its layer '${layer}' takes parameters. ${instead}`);
     }
     found.add(layer);
     for (const next of needsIn(layers.get(layer))) visit(next, layer);

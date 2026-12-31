@@ -50,8 +50,8 @@ pub fn add(a: i32, b: i32) -> i32 { a + b }
 - For options, take a struct and give fields defaults. JavaScript callers can omit those fields.
 - Check arguments with refined types, such as `pub type Size = u32 where self > 0`, instead of code in the function.
 - Enum variants are `camelCase` strings in JavaScript, such as `"pixelLimit"`. Variants with fields are objects tagged with `$`.
-- Declare expected failures with `fails { MyError }`. JavaScript gets a `BloodError` with `code`, `type` and `value`. Doc comments on variants become error messages.
-- Functions can declare `needs`. `std.sys` services get the host, and any other service `S` gets its `default` layer or else `S.Live`, created for each call. The layer cannot take parameters.
+- Declare expected failures with `fails { MyError }`. JavaScript gets a `BloodError` with `code`, `type` and `value`. Doc comments on error structs and variants become error messages.
+- Functions can declare `needs`. `std.sys` services get the host, and any other service `S` gets its `default` layer or else `S.Live`, created for each call. The layer cannot take parameters. To choose another, leave the service out of `needs` and use `provide` inside the function.
 - A crash in Blood code, such as integer overflow, throws an `Error` with `code: "ERR_BLOOD_TRAP"`.
 - Prefer `u32`, `i32` or `f64` for everyday numbers. `i64` and `u64` are `bigint` in JavaScript.
 - Maps, recursive types, nested `Option`s and structs with private fields cannot cross. The build names the argument that needs changing.

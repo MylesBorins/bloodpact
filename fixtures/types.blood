@@ -29,6 +29,16 @@ pub struct DrawOptions {
 }
 
 pub struct Rejected { message: str, code: u32 }
+
+/// The disk is full, so nothing
+/// was saved.
+///
+/// Later paragraphs are not part of the message.
+pub struct DiskFull { free: u32 }
+
+@derive(bloodpact.Export)
+pub fn save() fails { DiskFull } { fail DiskFull { free: 3 } }
+
 pub enum Broken {
     /// The service is offline.
     Offline

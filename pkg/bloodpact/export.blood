@@ -394,9 +394,13 @@ priv fn write_expr(s: std.meta.Schema, mut b: std.meta.Builder, mut g: Gen, ty: 
 /// One struct, or one variant of an enum, taken apart: the pattern, its `Js`, and its error text.
 priv struct Row { pat: std.meta.Pat, js: std.meta.Expr, code: str, text: str }
 
-priv fn first_line(doc: str) -> str {
-    for line in doc.lines() { if !line.trim().is_empty() { return line.trim().clone() } }
-    ""
+/// What an error says: the first paragraph of the doc comment on its type or variant, or else its name.
+priv fn error_text(doc: str, name: str) -> str {
+    let lines: Vec<str> = []
+    for line in doc.lines() {
+        if !line.trim().is_empty() { lines.push(line.trim().clone()) } else if !lines.is_empty() { break }
+    }
+    if lines.is_empty() { bloodpact.internal.words(name) } else { std.text.join(lines, " ") }
 }
 
 priv fn written_rows(s: std.meta.Schema, mut b: std.meta.Builder, mut g: Gen, ty: std.meta.Ty, at: str) -> Vec<Row> fails { std.meta.Refused } {
@@ -406,10 +410,10 @@ priv fn written_rows(s: std.meta.Schema, mut b: std.meta.Builder, mut g: Gen, ty
             let prefix = fresh(mut g, "f").concat("_")
             let entries = entries_of(s, mut b, mut g, fields, prefix, at)?
             let record = helper(s, "record_js")?
-            let name = std.meta.def_info(s, def).name
+            let info = std.meta.def_info(s, def)
             out.push(Row {
                 pat: bind_all(mut b, def, .None, prefix, fields), js: quote { $record([..$entries]) },
-                code: bloodpact.internal.variant_name(name), text: bloodpact.internal.words(name),
+                code: bloodpact.internal.variant_name(info.name), text: error_text(info.doc, info.name),
             })
         }
         .Enum { def, variants, .. } => {
@@ -418,11 +422,10 @@ priv fn written_rows(s: std.meta.Schema, mut b: std.meta.Builder, mut g: Gen, ty
                 let prefix = fresh(mut g, "f").concat("_")
                 let entries = entries_of(s, mut b, mut g, v.fields, prefix, at)?
                 let js_name = bloodpact.internal.variant_name(v.name)
-                let doc = first_line(v.doc)
                 out.push(Row {
                     pat: bind_all(mut b, def, .Some(v.name.clone()), prefix, v.fields),
                     js: quote { $case_js($js_name, [..$entries]) },
-                    text: if doc.is_empty() { bloodpact.internal.words(v.name) } else { doc },
+                    text: error_text(v.doc, v.name),
                     code: js_name,
                 })
             }

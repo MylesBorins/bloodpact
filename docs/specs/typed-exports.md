@@ -65,7 +65,7 @@ The addon carries its export names and declarations in a hidden `__bloodpact` pr
 
 * Needs Blood 0.0.26, which the CLI checks. `std.meta` can change between releases.
 * Maps, recursive types, nested `Option`s and structs with private fields are build errors.
-* An addon cannot choose another layer for a service. Layers are created for each call and cannot take parameters.
+* The build picks one layer for each service, creates it for each call, and cannot give it parameters. A function can `provide` another layer itself.
 * Garbage collection does not free native state.
 
 ## Decisions

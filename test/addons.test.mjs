@@ -105,13 +105,21 @@ pub service Db { fn n() -> u32 }
 @derive(bloodpact.Export)
 pub fn count() -> u32 needs { Db } { Db.n() }
 `;
-    withAddon("nolayer", lib, (dir) => {
+    withAddon("nolayer", lib, (dir, run) => {
       const res = spawnSync(process.execPath, [CLI, "build"], { cwd: dir, encoding: "utf8" });
       assert.equal(res.status, 1);
-      assert.match(res.stderr, /'nolayer\.count' needs 'Db', but there is no layer 'nolayer\.Db\.Live'/);
+      assert.match(res.stderr, /'nolayer\.count' needs 'Db', but there is no layer 'nolayer\.Db\.Live'\. .*choose a layer inside 'nolayer\.count'/);
       writeFileSync(join(dir, "lib.blood"), `${lib}pub layer Db.Live(size: u32): Db { fn n() -> u32 { size } }\n`);
       const params = spawnSync(process.execPath, [CLI, "build"], { cwd: dir, encoding: "utf8" });
       assert.match(params.stderr, /its layer 'nolayer\.Db\.Live' takes parameters/);
+
+      // The way out that the errors suggest.
+      const inside = lib.replace("pub fn count() -> u32 needs { Db } { Db.n() }", `pub fn count() -> u32 { provide { Db.Live(7) } { read() } }
+priv fn read() -> u32 needs { Db } { Db.n() }
+pub layer Db.Live(size: u32): Db { fn n() -> u32 { size } }`);
+      writeFileSync(join(dir, "lib.blood"), inside);
+      run(CLI, "build");
+      assert.equal(run("-p", 'require("./nolayer.node").count()'), "7\n");
     });
   });
 });
