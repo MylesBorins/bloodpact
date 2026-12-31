@@ -47,6 +47,11 @@ pub fn halve(n: u32) -> Halved fails { Refused } {
       assert.deepEqual(JSON.parse(out), [
         "Hello from Blood, Git!", 3, { value: 4 }, "BloodError", "fetched.Refused", { $: "odd", value: 3 },
       ]);
+
+      // As on a new machine: `package.lock` exists, but nothing has downloaded the packages.
+      const env = { ...process.env, BLOOD_PKG_CACHE: join(dir, "..", "empty-cache") };
+      const cold = spawnSync(process.execPath, [CLI, "build"], { cwd: dir, encoding: "utf8", env });
+      assert.equal(cold.status, 0, cold.stdout + cold.stderr);
     });
   });
 

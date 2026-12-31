@@ -44,11 +44,14 @@ function run(cmd, args, cwd) {
   }
 }
 
-/** Creates `package.lock` on first use, since Blood refuses external dependencies without one. */
-function ensureLock(cwd) {
-  if (existsSync(join(cwd, "package.blood")) && !existsSync(join(cwd, "package.lock"))) {
-    run(findBloodBin(), ["pkg", "lock"], cwd);
-  }
+/**
+ * Creates `package.lock` on first use, since Blood refuses external dependencies without one.
+ * Otherwise downloads the packages it locks, which `blood map` does not do.
+ */
+function ensurePackages(cwd) {
+  if (!existsSync(join(cwd, "package.blood"))) return;
+  const locked = existsSync(join(cwd, "package.lock"));
+  run(findBloodBin(), ["pkg", locked ? "fetch" : "lock"], cwd);
 }
 
 /** Layers for the host services whose layer is not named `Live`, or needs another. */
@@ -458,7 +461,7 @@ async function cmdBuild(argv) {
   const defaultOut = flags.targetName ? `./${binaryName}.${currentTriple()}.node` : `./${binaryName}.node`;
   const outPath = resolve(cwd, flags.out ?? defaultOut);
   withBuildLock(cwd, () => {
-    ensureLock(cwd);
+    ensurePackages(cwd);
     compileAddon({ cwd, pkgName, outPath, dev: flags.dev });
   });
   console.log(`ok: built ${relative(cwd, outPath) || outPath}`);
@@ -670,13 +673,13 @@ async function cmdInitCi(argv) {
 
 async function cmdCheck() {
   const cwd = process.cwd();
-  ensureLock(cwd);
+  ensurePackages(cwd);
   run(findBloodBin(), ["check"], cwd);
 }
 
 async function cmdTest() {
   const cwd = process.cwd();
-  ensureLock(cwd);
+  ensurePackages(cwd);
   // Pure Blood unit tests run on Blood's VM engine since N-API symbols only exist inside Node.
   run(findBloodBin(), ["test", "--engine", "vm"], cwd);
   await loadCore();
