@@ -1,7 +1,7 @@
 namespace bloodpact
 
 /// Global types the declarations use, which an addon's own types must not replace.
-priv const TS_GLOBALS: str = " Error Promise Uint8Array Buffer BloodError "
+priv const TS_GLOBALS: str = " Error Promise Uint8Array Buffer BloodError AbortSignal "
 
 /// The declarations being written. An `input` type comes from JavaScript, so its defaulted fields
 /// are optional; an output always has them.
@@ -213,6 +213,7 @@ pub fn dts(ops: Vec<Op>) -> str fails { Error } {
         for i in 0..op.params.len() {
             params.push(ts_param(ts, op.params[i], i >= required))
         }
+        if op.is_async { params.push("options?: { signal?: AbortSignal }") }
         let result = ts_type(ts, op.result, false)
         if op.is_async { result = "Promise<$result>" }
         ts.out.push("export declare function ${op.name}(${std.text.join(params, ", ")}): $result;\n")

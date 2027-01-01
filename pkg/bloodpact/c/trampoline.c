@@ -15,6 +15,14 @@ extern int32_t napi_create_async_work(uint64_t env, uint64_t resource, uint64_t 
                                       void (*complete)(uint64_t, int32_t, void *), void *data, uint64_t *out);
 extern int32_t napi_queue_async_work(uint64_t env, uint64_t work);
 extern int32_t napi_delete_async_work(uint64_t env, uint64_t work);
+extern int32_t napi_cancel_async_work(uint64_t env, uint64_t work);
+extern int32_t napi_get_cb_info(uint64_t env, uint64_t info, size_t *argc, uint64_t *argv,
+                                uint64_t *this_arg, void **data);
+typedef uint64_t (*bp_listener_fn)(uint64_t env, uint64_t info);
+extern int32_t napi_create_function(uint64_t env, const char *name, size_t length, bp_listener_fn fn,
+                                    void *data, uint64_t *result);
+
+#define BLOODPACT_ABORT_INFO (UINT64_MAX - 2)
 
 // A Blood trap makes an exported function return 0, which JS would see as `undefined`.
 static uint64_t guarded_dispatch(uint64_t env, uint64_t info) {
@@ -27,6 +35,62 @@ static uint64_t guarded_dispatch(uint64_t env, uint64_t info) {
 
 uint64_t bloodpact_dispatch_ptr(void) {
     return (uint64_t)(uintptr_t)&guarded_dispatch;
+}
+
+// One abort state per signal-bearing async call. The JavaScript thread creates it, marks it,
+// cancels queued work, checks it at settlement, and frees it. No lock is needed.
+typedef struct {
+    uint64_t env;
+    uint64_t box;
+    uint64_t work;
+    int aborted;
+    int cancel_requested;
+} bp_abort;
+
+static _Thread_local bp_abort *bp_abort_current;
+
+static uint64_t bp_abort_listener(uint64_t env, uint64_t info) {
+    void *data = NULL;
+    if (napi_get_cb_info(env, info, NULL, NULL, NULL, &data) != 0) {
+        return 0;
+    }
+    bp_abort_current = data;
+    guarded_dispatch(env, BLOODPACT_ABORT_INFO);
+    bp_abort_current = NULL;
+    return 0;
+}
+
+uint64_t bloodpact_abort_new(uint64_t env, uint64_t box) {
+    bp_abort *a = calloc(1, sizeof *a);
+    if (a == NULL) return 0;
+    a->env = env;
+    a->box = box;
+    return (uint64_t)(uintptr_t)a;
+}
+
+int32_t bloodpact_abort_listener(uint64_t env, uint64_t handle, uint64_t *out) {
+    return napi_create_function(env, "abort", (size_t)-1, bp_abort_listener,
+                                (void *)(uintptr_t)handle, out);
+}
+
+uint64_t bloodpact_abort_fire_current(void) {
+    bp_abort *a = bp_abort_current;
+    if (a == NULL) return 0;
+    a->aborted = 1;
+    if (a->work != 0 && !a->cancel_requested) {
+        a->cancel_requested = 1;
+        napi_cancel_async_work(a->env, a->work);
+    }
+    return a->box;
+}
+
+int32_t bloodpact_abort_aborted(uint64_t handle) {
+    bp_abort *a = (bp_abort *)(uintptr_t)handle;
+    return a != NULL ? a->aborted : 0;
+}
+
+void bloodpact_abort_free(uint64_t handle) {
+    free((bp_abort *)(uintptr_t)handle);
 }
 
 // Async functions reuse `bloodpact_dispatch`, so addons need no extra entry points. Node never
@@ -60,12 +124,16 @@ static void task_complete(uint64_t env, int32_t status, void *data) {
     free(t);
 }
 
-int32_t bloodpact_task_queue(uint64_t env, uint64_t name, uint64_t job) {
+int32_t bloodpact_task_queue(uint64_t env, uint64_t name, uint64_t job, uint64_t abort) {
     task *t = calloc(1, sizeof *t);
     if (t == NULL) return 9; // napi_generic_failure
     t->job = job;
     int32_t status = napi_create_async_work(env, 0, name, task_execute, task_complete, t, &t->work);
     if (status == 0) {
+        if (abort != 0) {
+            bp_abort *a = (bp_abort *)(uintptr_t)abort;
+            a->work = t->work;
+        }
         status = napi_queue_async_work(env, t->work);
         if (status == 0) return 0;
         napi_delete_async_work(env, t->work);

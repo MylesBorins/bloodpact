@@ -20,6 +20,11 @@ priv fn throw_js_error(env: u64, err: Error) needs { bloodpact.sys.Napi } {
 /// run. See c/trampoline.c: env 0 runs a queued job, and info 0 settles a finished one.
 pub fn route(env: u64, info: u64) -> Option<u64> needs { bloodpact.sys.Napi } {
     try {
+        if info == bloodpact.ABORT_INFO {
+            let box = bloodpact.sys.Napi.abort_fire_current()
+            bloodpact.internal.abort_notify_box(box)
+            return .None
+        }
         if env == 0 { return .Some(read_op(info)?) }
         if info == 0 { settle_job(env); return .None }
         let argc: u64 = 0

@@ -33,6 +33,12 @@ priv fn describe(text: str, value: Js) -> str {
 
 /// Reads and checks the call's arguments against `params`, in order.
 pub fn bloodpact.internal.args(env: u64, info: u64, params: Vec<Slot>) -> Vec<Js> needs { bloodpact.sys.Napi } fails { Error } {
+    let (out, _) = bloodpact.internal.args_with_extra(env, info, params)?
+    out
+}
+
+/// Like `args`, and also returns the argument after the Blood parameters, if any.
+pub fn bloodpact.internal.args_with_extra(env: u64, info: u64, params: Vec<Slot>) -> (Vec<Js>, Option<Value>) needs { bloodpact.sys.Napi } fails { Error } {
     let given = raw_args(env, info)?
     let out: Vec<Js> = Vec.with_capacity(params.len())
     provide { Live(env) } {
@@ -45,7 +51,8 @@ pub fn bloodpact.internal.args(env: u64, info: u64, params: Vec<Slot>) -> Vec<Js
             out.push(read_js(from, p.shape, p.name)?)
         }
     }
-    out
+    let extra: Option<Value> = if params.len() < given.len() { .Some(given[params.len()]) } else { .None }
+    (out, extra)
 }
 
 /// Whether `shape` is an object that `{}` satisfies.
