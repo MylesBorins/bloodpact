@@ -76,11 +76,7 @@ pub struct Job {
     priv input: Option<Vec<Js>>
     /// Stays `.None` when the function crashes.
     priv output: Option<Result<Js, Error>>
-    priv abort: u64
-    priv js_box: u64
-    priv worker_box: u64
-    priv signal_ref: u64
-    priv listener_ref: u64
+    priv signal: Option<SignalState>
 }
 
 @derive(Copy)
@@ -135,42 +131,25 @@ priv fn start(env: u64, info: u64, op: u64, deferred: u64, name: str, params: Ve
         }
     }
     let abort = bloodpact.sys.Napi.abort_new(env, js_box)
-    if abort == 0 {
-        bloodpact.internal.abort_release_box(js_box)
-        bloodpact.internal.abort_release_box(worker_box)
-        fail Error.message("Too many async calls are running")
-    }
-    let listener_val: u64 = 0
-    let st = bloodpact.sys.Napi.abort_listener(env, abort, mut listener_val)
-    if st != bloodpact.sys.NAPI_OK {
-        cleanup_abort(env, abort, js_box, worker_box, 0, 0, .None, .None, false)
-        fail Error.napi_status(st, "napi_create_function")
-    }
-    let signal_ref: u64 = 0
-    let listener_ref: u64 = 0
-    if bloodpact.sys.Napi.create_reference(env, signal.raw, 1, mut signal_ref) != bloodpact.sys.NAPI_OK {
-        cleanup_abort(env, abort, js_box, worker_box, 0, 0, .None, .None, false)
-        fail Error.message("Could not reference AbortSignal")
-    }
-    if bloodpact.sys.Napi.create_reference(env, listener_val, 1, mut listener_ref) != bloodpact.sys.NAPI_OK {
-        cleanup_abort(env, abort, js_box, worker_box, signal_ref, 0, .None, .None, false)
-        fail Error.message("Could not reference abort listener")
-    }
-    let attached = try {
+    let state = SignalState { abort, js_box, worker_box, signal_ref: 0, listener_ref: 0 }
+    try {
+        if abort == 0 { fail Error.message("Too many async calls are running") }
+        let listener: u64 = 0
+        check_status(bloodpact.sys.Napi.abort_listener(env, abort, mut listener), "napi_create_function")?
+        check_status(bloodpact.sys.Napi.create_reference(env, signal.raw, 1, mut state.signal_ref), "napi_create_reference")?
+        check_status(bloodpact.sys.Napi.create_reference(env, listener, 1, mut state.listener_ref), "napi_create_reference")?
         let event = raw_string(env, "abort")?
-        let _ = call_method(env, signal, "addEventListener", [event, Value { raw: listener_val }])?
-        true
+        let _ = call_method(env, signal, "addEventListener", [event, Value { raw: listener }])?
+        queue_job(env, op, deferred, label, input, .Some(state))?
     } catch {
         e => {
-            cleanup_abort(env, abort, js_box, worker_box, signal_ref, listener_ref, .Some(signal), .Some(Value { raw: listener_val }), false)
+            release_signal(env, state)
             fail e
         }
     }
-    queue_job(env, op, deferred, label, input, .Some(SignalState {
-        abort, js_box, worker_box, signal_ref, listener_ref, signal, listener: Value { raw: listener_val }, attached,
-    }))?
 }
 
+/// What one call with an `AbortSignal` holds until it settles.
 @derive(Copy)
 priv struct SignalState {
     abort: u64
@@ -178,9 +157,6 @@ priv struct SignalState {
     worker_box: u64
     signal_ref: u64
     listener_ref: u64
-    signal: Value
-    listener: Value
-    attached: bool
 }
 
 priv fn queue_job(
@@ -192,26 +168,14 @@ priv fn queue_job(
     signal: Option<SignalState>,
 ) needs { bloodpact.sys.Napi } fails { Error } {
     let abort: u64 = match signal { .Some(s) => s.abort, .None => 0 }
-    let js_box: u64 = match signal { .Some(s) => s.js_box, .None => 0 }
-    let worker_box: u64 = match signal { .Some(s) => s.worker_box, .None => 0 }
-    let signal_ref: u64 = match signal { .Some(s) => s.signal_ref, .None => 0 }
-    let listener_ref: u64 = match signal { .Some(s) => s.listener_ref, .None => 0 }
-    let made = std.hot.try_box_new_shared(Job {
-        op, deferred, input: .Some(input), output: .None,
-        abort, js_box, worker_box, signal_ref, listener_ref,
-    })
+    let made = std.hot.try_box_new_shared(Job { op, deferred, input: .Some(input), output: .None, signal })
     let job = match move made {
         .Ok(id) => id
-        .Err(failed_job) => {
-            let _ = failed_job
-            if signal is .Some(s) { cleanup_signal(env, s) }
-            fail Error.message("Too many async calls are running")
-        }
+        .Err(_) => fail Error.message("Too many async calls are running")
     }
     let st = bloodpact.sys.Napi.task_queue(env, label.raw, job, abort)
     if st != bloodpact.sys.NAPI_OK {
         std.hot.box_drop<Job>(job)
-        if signal is .Some(s) { cleanup_signal(env, s) }
         fail Error.napi_status(st, "napi_queue_async_work")
     }
 }
@@ -219,33 +183,16 @@ priv fn queue_job(
 /// Resolves or rejects the promise of the call that just finished.
 priv fn settle_job(env: u64) needs { bloodpact.sys.Napi } {
     let .Some(job) = std.hot.try_box_into_inner<Job>(bloodpact.sys.Napi.task_job()) else { return }
-    let Job { deferred, output, abort, js_box, worker_box, signal_ref, listener_ref, .. } = move job
-    let aborted = abort != 0 && bloodpact.sys.Napi.abort_aborted(abort) != 0
-    let reason = if aborted {
-        try { abort_reason(env, signal_ref)? } catch {
+    let Job { deferred, output, signal, .. } = move job
+    let aborted = match signal { .Some(st) => bloodpact.sys.Napi.abort_aborted(st.abort) != 0, .None => false }
+    let reason = match signal {
+        .Some(st) if aborted => try { abort_reason(env, st.signal_ref)? } catch {
             Error.Message { .. } | Error.Type { .. } | Error.NapiStatus { .. } | Error.Thrown { .. } => Value { raw: 0 }
-        }
-    } else { Value { raw: 0 } }
+        },
+        _ => Value { raw: 0 }
+    }
+    if signal is .Some(st) { release_signal(env, st) }
     try {
-        if listener_ref != 0 {
-            let listener_val: u64 = 0
-            if bloodpact.sys.Napi.get_reference_value(env, listener_ref, mut listener_val) == bloodpact.sys.NAPI_OK {
-                let sig_val: u64 = 0
-                if signal_ref != 0 && bloodpact.sys.Napi.get_reference_value(env, signal_ref, mut sig_val) == bloodpact.sys.NAPI_OK {
-                    let _ = try { detach_abort(env, Value { raw: sig_val }, Value { raw: listener_val })?; true } catch {
-                        Error.Message { .. } | Error.Type { .. } | Error.NapiStatus { .. } | Error.Thrown { .. } => {
-                            clear_pending_exception(env)
-                            false
-                        }
-                    }
-                }
-            }
-        }
-        if signal_ref != 0 { let _ = bloodpact.sys.Napi.delete_reference(env, signal_ref) }
-        if listener_ref != 0 { let _ = bloodpact.sys.Napi.delete_reference(env, listener_ref) }
-        if abort != 0 { bloodpact.sys.Napi.abort_free(abort) }
-        if js_box != 0 { bloodpact.internal.abort_release_box(js_box) }
-        if worker_box != 0 { bloodpact.internal.abort_release_box(worker_box) }
         if aborted {
             let value = if reason.raw != 0 { reason.raw } else { default_abort_reason(env)?.raw }
             check_status(bloodpact.sys.Napi.reject_deferred(env, deferred, value), "napi_reject_deferred")?
@@ -376,20 +323,14 @@ priv fn detach_abort(env: u64, signal: Value, listener: Value) -> Value needs { 
     call_method(env, signal, "removeEventListener", [label, listener])?
 }
 
-priv fn cleanup_abort(
-    env: u64,
-    abort: u64,
-    js_box: u64,
-    worker_box: u64,
-    signal_ref: u64,
-    listener_ref: u64,
-    signal: Option<Value>,
-    listener: Option<Value>,
-    attached: bool,
-) needs { bloodpact.sys.Napi } {
-    if attached {
-        if signal is .Some(sig) && listener is .Some(fn_val) {
-            let _ = try { detach_abort(env, sig, fn_val)?; true } catch {
+/// Removes the abort listener and frees everything the call held for its signal.
+priv fn release_signal(env: u64, s: SignalState) needs { bloodpact.sys.Napi } {
+    if s.signal_ref != 0 && s.listener_ref != 0 {
+        let signal: u64 = 0
+        let listener: u64 = 0
+        if bloodpact.sys.Napi.get_reference_value(env, s.signal_ref, mut signal) == bloodpact.sys.NAPI_OK
+            && bloodpact.sys.Napi.get_reference_value(env, s.listener_ref, mut listener) == bloodpact.sys.NAPI_OK {
+            let _ = try { detach_abort(env, Value { raw: signal }, Value { raw: listener })?; true } catch {
                 Error.Message { .. } | Error.Type { .. } | Error.NapiStatus { .. } | Error.Thrown { .. } => {
                     clear_pending_exception(env)
                     false
@@ -397,15 +338,11 @@ priv fn cleanup_abort(
             }
         }
     }
-    if signal_ref != 0 { let _ = bloodpact.sys.Napi.delete_reference(env, signal_ref) }
-    if listener_ref != 0 { let _ = bloodpact.sys.Napi.delete_reference(env, listener_ref) }
-    if abort != 0 { bloodpact.sys.Napi.abort_free(abort) }
-    if js_box != 0 { bloodpact.internal.abort_release_box(js_box) }
-    if worker_box != 0 { bloodpact.internal.abort_release_box(worker_box) }
-}
-
-priv fn cleanup_signal(env: u64, s: SignalState) needs { bloodpact.sys.Napi } {
-    cleanup_abort(env, s.abort, s.js_box, s.worker_box, s.signal_ref, s.listener_ref, .Some(s.signal), .Some(s.listener), s.attached)
+    if s.signal_ref != 0 { let _ = bloodpact.sys.Napi.delete_reference(env, s.signal_ref) }
+    if s.listener_ref != 0 { let _ = bloodpact.sys.Napi.delete_reference(env, s.listener_ref) }
+    if s.abort != 0 { bloodpact.sys.Napi.abort_free(s.abort) }
+    bloodpact.internal.abort_release_box(s.js_box)
+    bloodpact.internal.abort_release_box(s.worker_box)
 }
 
 // --- On a worker thread ---
@@ -420,7 +357,9 @@ priv fn read_op(job: u64) -> u64 fails { Error } {
 pub fn bloodpact.internal.job_args(job: u64) -> Vec<Js> fails { Error } { take_input(job)? }
 
 pub fn bloodpact.internal.job_abort_box(job: u64) -> u64 {
-    std.hot.try_with_box_mut<Job, u64>(job) { mut j => j.worker_box } ?? 0
+    std.hot.try_with_box_mut<Job, u64>(job) { mut j =>
+        match j.signal { .Some(s) => s.worker_box, .None => 0 }
+    } ?? 0
 }
 
 priv fn take_input(job: u64) -> Vec<Js> fails { Error } {

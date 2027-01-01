@@ -186,6 +186,15 @@ describe("Async AbortSignal", () => {
     await assert.rejects(m.add(1, 2, { signal: {} }), { name: "TypeError", message: "options.signal: expected AbortSignal" });
   });
 
+  it("ignores a listener that a signal keeps after its call settles", async () => {
+    let stale;
+    const keeps = { aborted: false, addEventListener: (_, f) => { stale = f; }, removeEventListener() {} };
+    assert.equal(await m.add(1, 1, { signal: keeps }), 2);
+    const next = m.add(2, 2, { signal: new AbortController().signal });
+    stale();
+    assert.equal(await next, 4);
+  });
+
   it("removes the abort listener when a call settles", async () => {
     const c = new AbortController();
     let added = 0;
