@@ -1,5 +1,74 @@
 namespace bloodpact
 
+/// Sentinel `info` that `bloodpact_dispatch` receives from a JavaScript abort listener.
+pub const ABORT_INFO: u64 = 18446744073709551613
+
+/// Cross-thread state for one async call: the abort wake flag and a done marker so a normal
+/// completion stops the watcher without cancelling the call's scope.
+pub struct bloodpact.internal.AbortShared {
+    priv flag: std.sync.WaitFlag
+    priv done: std.sync.Atomic<u32>
+}
+
+pub fn bloodpact.internal.abort_shared_new() -> std.sync.Shared<AbortShared> {
+    std.sync.Shared.new<AbortShared>(AbortShared {
+        flag: std.sync.WaitFlag.new(),
+        done: std.sync.Atomic.new<u32>(0u32),
+    })
+}
+
+pub fn bloodpact.internal.abort_shared_share(s: std.sync.Shared<AbortShared>) -> std.sync.Shared<AbortShared> {
+    std.sync.Shared.share(s)
+}
+
+pub fn bloodpact.internal.abort_shared_drop(move s: std.sync.Shared<AbortShared>) {
+    std.sync.Shared.release(move s)
+}
+
+pub fn bloodpact.internal.abort_watch_clone(box: u64) -> std.sync.Shared<AbortShared> {
+    let made = std.hot.try_with_box<std.sync.Shared<AbortShared>, std.sync.Shared<AbortShared>>(box, |s: std.sync.Shared<AbortShared>| -> std.sync.Shared<AbortShared> {
+        std.sync.Shared.share(s)
+    })
+    match made {
+        .Some(v) => v,
+        .None => std.sync.Shared.new<AbortShared>(AbortShared {
+            flag: std.sync.WaitFlag.new(),
+            done: std.sync.Atomic.new<u32>(1u32),
+        })
+    }
+}
+
+pub fn bloodpact.internal.abort_wait(s: std.sync.Shared<AbortShared>) -> bool {
+    std.sync.Shared.with(s, |state: AbortShared| -> bool {
+        if state.done.load(std.sync.Ordering.Acquire) != 0u32 { return false }
+        let notified = state.flag.wait_cancel(std.Option<u64>.None)
+        if state.done.load(std.sync.Ordering.Acquire) != 0u32 { false } else { notified }
+    })
+}
+
+pub fn bloodpact.internal.abort_complete(s: std.sync.Shared<AbortShared>) {
+    std.sync.Shared.with(s, |state: AbortShared| -> () {
+        state.done.store(1u32, std.sync.Ordering.Release)
+        state.flag.notify_all()
+    })
+}
+
+pub fn bloodpact.internal.abort_notify_box(box: u64) {
+    let _ = std.hot.try_with_box<std.sync.Shared<AbortShared>, bool>(box, |s: std.sync.Shared<AbortShared>| -> bool {
+        std.sync.Shared.with(s, |state: AbortShared| -> bool {
+            state.flag.notify_all()
+            true
+        })
+    })
+}
+
+pub fn bloodpact.internal.abort_release_box(box: u64) {
+    match std.hot.try_box_into_inner<std.sync.Shared<AbortShared>>(box) {
+        .Some(s) => std.sync.Shared.release(move s),
+        .None => ()
+    }
+}
+
 /// One queued async call. Arguments and results cross threads as `Js`, never as JS handles.
 pub struct Job {
     priv op: u64
@@ -7,6 +76,14 @@ pub struct Job {
     priv input: Option<Vec<Js>>
     /// Stays `.None` when the function crashes.
     priv output: Option<Result<Js, Error>>
+    priv signal: Option<SignalState>
+}
+
+@derive(Copy)
+priv struct AsyncOptions {
+    signal: Option<Value>
+    aborted: bool
+    reason: Value
 }
 
 // --- On the JS thread ---
@@ -16,21 +93,87 @@ pub fn bloodpact.internal.spawn(env: u64, info: u64, op: u64, name: str, params:
     let deferred: u64 = 0
     let promise: u64 = 0
     check_status(bloodpact.sys.Napi.create_promise(env, mut deferred, mut promise), "napi_create_promise")?
-    try { enqueue(env, info, op, deferred, name, params)? } catch {
+    try { start(env, info, op, deferred, name, params)? } catch {
         e => reject(env, deferred, e)?
     }
     promise
 }
 
-priv fn enqueue(env: u64, info: u64, op: u64, deferred: u64, name: str, params: Vec<Slot>) needs { bloodpact.sys.Napi } fails { Error } {
-    let input = bloodpact.internal.args(env, info, params)?
+priv fn start(env: u64, info: u64, op: u64, deferred: u64, name: str, params: Vec<Slot>) needs { bloodpact.sys.Napi } fails { Error } {
     let label = raw_string(env, name)?
-    let made = std.hot.try_box_new_shared(Job { op, deferred, input: .Some(input), output: .None })
+    let (input, extra) = bloodpact.internal.args_with_extra(env, info, params)?
+    let options = read_options(env, extra)?
+    if options.aborted {
+        let reason = if options.reason.raw != 0 { options.reason } else { default_abort_reason(env)? }
+        check_status(bloodpact.sys.Napi.reject_deferred(env, deferred, reason.raw), "napi_reject_deferred")?
+        return
+    }
+    let .Some(signal) = options.signal else {
+        queue_job(env, op, deferred, label, input, .None)?
+        return
+    }
+    let shared = bloodpact.internal.abort_shared_new()
+    let for_js = bloodpact.internal.abort_shared_share(shared)
+    let js_box = match std.hot.try_box_new_shared<std.sync.Shared<bloodpact.internal.AbortShared>>(move for_js) {
+        .Ok(id) => id,
+        .Err(s) => {
+            bloodpact.internal.abort_shared_drop(move s)
+            bloodpact.internal.abort_shared_drop(move shared)
+            fail Error.message("Too many async calls are running")
+        }
+    }
+    let worker_box = match std.hot.try_box_new_shared<std.sync.Shared<bloodpact.internal.AbortShared>>(move shared) {
+        .Ok(id) => id,
+        .Err(s) => {
+            bloodpact.internal.abort_shared_drop(move s)
+            bloodpact.internal.abort_release_box(js_box)
+            fail Error.message("Too many async calls are running")
+        }
+    }
+    let abort = bloodpact.sys.Napi.abort_new(env, js_box)
+    let state = SignalState { abort, js_box, worker_box, signal_ref: 0, listener_ref: 0 }
+    try {
+        if abort == 0 { fail Error.message("Too many async calls are running") }
+        let listener: u64 = 0
+        check_status(bloodpact.sys.Napi.abort_listener(env, abort, mut listener), "napi_create_function")?
+        check_status(bloodpact.sys.Napi.create_reference(env, signal.raw, 1, mut state.signal_ref), "napi_create_reference")?
+        check_status(bloodpact.sys.Napi.create_reference(env, listener, 1, mut state.listener_ref), "napi_create_reference")?
+        let event = raw_string(env, "abort")?
+        let _ = call_method(env, signal, "addEventListener", [event, Value { raw: listener }])?
+        queue_job(env, op, deferred, label, input, .Some(state))?
+    } catch {
+        e => {
+            release_signal(env, state)
+            fail e
+        }
+    }
+}
+
+/// What one call with an `AbortSignal` holds until it settles.
+@derive(Copy)
+priv struct SignalState {
+    abort: u64
+    js_box: u64
+    worker_box: u64
+    signal_ref: u64
+    listener_ref: u64
+}
+
+priv fn queue_job(
+    env: u64,
+    op: u64,
+    deferred: u64,
+    label: Value,
+    move input: Vec<Js>,
+    signal: Option<SignalState>,
+) needs { bloodpact.sys.Napi } fails { Error } {
+    let abort: u64 = match signal { .Some(s) => s.abort, .None => 0 }
+    let made = std.hot.try_box_new_shared(Job { op, deferred, input: .Some(input), output: .None, signal })
     let job = match move made {
         .Ok(id) => id
         .Err(_) => fail Error.message("Too many async calls are running")
     }
-    let st = bloodpact.sys.Napi.task_queue(env, label.raw, job)
+    let st = bloodpact.sys.Napi.task_queue(env, label.raw, job, abort)
     if st != bloodpact.sys.NAPI_OK {
         std.hot.box_drop<Job>(job)
         fail Error.napi_status(st, "napi_queue_async_work")
@@ -40,25 +183,38 @@ priv fn enqueue(env: u64, info: u64, op: u64, deferred: u64, name: str, params: 
 /// Resolves or rejects the promise of the call that just finished.
 priv fn settle_job(env: u64) needs { bloodpact.sys.Napi } {
     let .Some(job) = std.hot.try_box_into_inner<Job>(bloodpact.sys.Napi.task_job()) else { return }
-    let Job { deferred, output, .. } = move job
+    let Job { deferred, output, signal, .. } = move job
+    let aborted = match signal { .Some(st) => bloodpact.sys.Napi.abort_aborted(st.abort) != 0, .None => false }
+    let reason = match signal {
+        .Some(st) if aborted => try { abort_reason(env, st.signal_ref)? } catch {
+            Error.Message { .. } | Error.Type { .. } | Error.NapiStatus { .. } | Error.Thrown { .. } => Value { raw: 0 }
+        },
+        _ => Value { raw: 0 }
+    }
+    if signal is .Some(st) { release_signal(env, st) }
     try {
-        match move output {
-            .Some(.Ok(js)) => {
-                try {
-                    let val = bloodpact.internal.write(env, js)?
-                    check_status(bloodpact.sys.Napi.resolve_deferred(env, deferred, val.raw), "napi_resolve_deferred")?
-                } catch { e => reject(env, deferred, e)? }
-            }
-            .Some(.Err(e)) => reject(env, deferred, e)?
-            .None => {
-                let buf = Vec.filled(512, 0u8)
-                let len = bloodpact.sys.Napi.task_trap(mut buf, std.ffi.CSize.from_u64(512))
-                let text = std.text.from_utf8(buf.slice(0, len)) catch { std.Malformed { .. } => "Blood code crashed" }
-                let err = error_value(env, Error.message(if text.is_empty() { "Async call was cancelled" } else { text }))?
-                if !text.is_empty() {
-                    provide { Live(env) } { Node.set(err, "code", Node.string("ERR_BLOOD_TRAP")?)? }
+        if aborted {
+            let value = if reason.raw != 0 { reason.raw } else { default_abort_reason(env)?.raw }
+            check_status(bloodpact.sys.Napi.reject_deferred(env, deferred, value), "napi_reject_deferred")?
+        } else {
+            match move output {
+                .Some(.Ok(js)) => {
+                    try {
+                        let val = bloodpact.internal.write(env, js)?
+                        check_status(bloodpact.sys.Napi.resolve_deferred(env, deferred, val.raw), "napi_resolve_deferred")?
+                    } catch { e => reject(env, deferred, e)? }
                 }
-                check_status(bloodpact.sys.Napi.reject_deferred(env, deferred, err.raw), "napi_reject_deferred")?
+                .Some(.Err(e)) => reject(env, deferred, e)?
+                .None => {
+                    let buf = Vec.filled(512, 0u8)
+                    let len = bloodpact.sys.Napi.task_trap(mut buf, std.ffi.CSize.from_u64(512))
+                    let text = std.text.from_utf8(buf.slice(0, len)) catch { std.Malformed { .. } => "Blood code crashed" }
+                    let err = error_value(env, Error.message(if text.is_empty() { "Async call was cancelled" } else { text }))?
+                    if !text.is_empty() {
+                        provide { Live(env) } { Node.set(err, "code", Node.string("ERR_BLOOD_TRAP")?)? }
+                    }
+                    check_status(bloodpact.sys.Napi.reject_deferred(env, deferred, err.raw), "napi_reject_deferred")?
+                }
             }
         }
     } catch { e => throw_js_error(env, e) }
@@ -77,6 +233,118 @@ priv fn reject(env: u64, deferred: u64, err: Error) needs { bloodpact.sys.Napi }
     check_status(bloodpact.sys.Napi.reject_deferred(env, deferred, reason), "napi_reject_deferred")?
 }
 
+// --- Options and AbortSignal ---
+
+priv fn read_options(env: u64, extra: Option<Value>) -> AsyncOptions needs { bloodpact.sys.Napi } fails { Error } {
+    let none = AsyncOptions { signal: .None, aborted: false, reason: Value { raw: 0 } }
+    let .Some(opt) = extra else { return none }
+    provide { Live(env) } {
+        let kind = Node.type_of(opt)?
+        // Callers such as `xs.map(f)` pass extra arguments. Anything but an object is ignored.
+        if kind != .Object || Node.is_array(opt)? {
+            none
+        } else {
+            let sig = Node.get(opt, "signal")?
+            let sk = Node.type_of(sig)?
+            if sk is .Undefined {
+                none
+            } else if sk != .Object || Node.is_array(sig)? {
+                fail Error.type_error("options.signal: expected AbortSignal, got ${kind_name(sk)}")
+            } else {
+                let add_fn = Node.get(sig, "addEventListener")?
+                let remove_fn = Node.get(sig, "removeEventListener")?
+                let aborted_val = Node.get(sig, "aborted")?
+                if Node.type_of(add_fn)? != .Function || Node.type_of(remove_fn)? != .Function || Node.type_of(aborted_val)? != .Boolean {
+                    fail Error.type_error("options.signal: expected AbortSignal")
+                }
+                let aborted = Node.as_bool(aborted_val)?
+                let reason = if aborted {
+                    let r = Node.get(sig, "reason")?
+                    if Node.type_of(r)? is .Undefined { Value { raw: 0 } } else { r }
+                } else { Value { raw: 0 } }
+                AsyncOptions { signal: .Some(sig), aborted, reason }
+            }
+        }
+    }
+}
+
+priv fn default_abort_reason(env: u64) -> Value needs { bloodpact.sys.Napi } fails { Error } {
+    let text = raw_string(env, "This operation was aborted")?
+    let out: u64 = 0
+    check_status(bloodpact.sys.Napi.create_error(env, 0, text.raw, mut out), "napi_create_error")?
+    let err = Value { raw: out }
+    provide { Live(env) } {
+        Node.set(err, "name", Node.string("AbortError")?)?
+        Node.set(err, "code", Node.string("ABORT_ERR")?)?
+    }
+    err
+}
+
+priv fn abort_reason(env: u64, signal_ref: u64) -> Value needs { bloodpact.sys.Napi } fails { Error } {
+    if signal_ref != 0 {
+        let sig_val: u64 = 0
+        if bloodpact.sys.Napi.get_reference_value(env, signal_ref, mut sig_val) == bloodpact.sys.NAPI_OK && sig_val != 0 {
+            let reason = provide { Live(env) } { Node.get(Value { raw: sig_val }, "reason")? }
+            let kind = provide { Live(env) } { Node.type_of(reason)? }
+            if kind != .Undefined { return reason }
+        }
+    }
+    default_abort_reason(env)?
+}
+
+priv fn clear_pending_exception(env: u64) needs { bloodpact.sys.Napi } {
+    let pending = false
+    let _ = bloodpact.sys.Napi.is_exception_pending(env, mut pending)
+    if pending {
+        let thrown: u64 = 0
+        let _ = bloodpact.sys.Napi.take_exception(env, mut thrown)
+    }
+}
+
+priv fn call_method(env: u64, recv: Value, name: str, args: Vec<Value>) -> Value needs { bloodpact.sys.Napi } fails { Error } {
+    let method = provide { Live(env) } { Node.get(recv, name)? }
+    let argc = args.len()
+    let argv: Vec<u64> = Vec.with_capacity(if argc == 0 { 1 } else { argc })
+    for a in args { argv.push(a.raw) }
+    if argc == 0 { argv.push(0) }
+    let out: u64 = 0
+    let st = bloodpact.sys.Napi.call_function(env, recv.raw, method.raw, std.ffi.CSize.from_u64(argc), argv, mut out)
+    let pending = false
+    let _ = bloodpact.sys.Napi.is_exception_pending(env, mut pending)
+    if pending {
+        fail Error.message("JavaScript exception")
+    }
+    check_status(st, "napi_call_function")?
+    Value { raw: out }
+}
+
+priv fn detach_abort(env: u64, signal: Value, listener: Value) -> Value needs { bloodpact.sys.Napi } fails { Error } {
+    let label = raw_string(env, "abort")?
+    call_method(env, signal, "removeEventListener", [label, listener])?
+}
+
+/// Removes the abort listener and frees everything the call held for its signal.
+priv fn release_signal(env: u64, s: SignalState) needs { bloodpact.sys.Napi } {
+    if s.signal_ref != 0 && s.listener_ref != 0 {
+        let signal: u64 = 0
+        let listener: u64 = 0
+        if bloodpact.sys.Napi.get_reference_value(env, s.signal_ref, mut signal) == bloodpact.sys.NAPI_OK
+            && bloodpact.sys.Napi.get_reference_value(env, s.listener_ref, mut listener) == bloodpact.sys.NAPI_OK {
+            let _ = try { detach_abort(env, Value { raw: signal }, Value { raw: listener })?; true } catch {
+                Error.Message { .. } | Error.Type { .. } | Error.NapiStatus { .. } | Error.Thrown { .. } => {
+                    clear_pending_exception(env)
+                    false
+                }
+            }
+        }
+    }
+    if s.signal_ref != 0 { let _ = bloodpact.sys.Napi.delete_reference(env, s.signal_ref) }
+    if s.listener_ref != 0 { let _ = bloodpact.sys.Napi.delete_reference(env, s.listener_ref) }
+    if s.abort != 0 { bloodpact.sys.Napi.abort_free(s.abort) }
+    bloodpact.internal.abort_release_box(s.js_box)
+    bloodpact.internal.abort_release_box(s.worker_box)
+}
+
 // --- On a worker thread ---
 
 priv fn lost_job() -> Error { Error.message("Async call was lost") }
@@ -87,6 +355,12 @@ priv fn read_op(job: u64) -> u64 fails { Error } {
 }
 
 pub fn bloodpact.internal.job_args(job: u64) -> Vec<Js> fails { Error } { take_input(job)? }
+
+pub fn bloodpact.internal.job_abort_box(job: u64) -> u64 {
+    std.hot.try_with_box_mut<Job, u64>(job) { mut j =>
+        match j.signal { .Some(s) => s.worker_box, .None => 0 }
+    } ?? 0
+}
 
 priv fn take_input(job: u64) -> Vec<Js> fails { Error } {
     let taken = std.hot.try_with_box_mut<Job, Option<Vec<Js>>>(job) { mut j =>

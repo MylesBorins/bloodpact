@@ -23,7 +23,7 @@ pub extern service Napi {
     fn memcpy_from_raw(@ptr mut dst: [u8], src_addr: u64, len: std.ffi.CSize) = "bloodpact_memcpy"
 
     // --- Async operations (see c/trampoline.c) ---
-    fn task_queue(env: u64, name: u64, job: u64) -> i32 = "bloodpact_task_queue"
+    fn task_queue(env: u64, name: u64, job: u64, abort: u64) -> i32 = "bloodpact_task_queue"
     fn task_job() -> u64 = "bloodpact_task_job"
     fn task_trap(@ptr mut out: [u8], cap: std.ffi.CSize) -> u64 = "bloodpact_task_trap"
 
@@ -176,4 +176,22 @@ pub extern service Napi {
 
     fn take_exception(env: u64, mut out: u64) -> i32 = "napi_get_and_clear_last_exception"
     fn is_exception_pending(env: u64, mut out: bool) -> i32 = "napi_is_exception_pending"
+
+    // --- Abort signals (see c/trampoline.c) ---
+    fn abort_new(env: u64, box: u64) -> u64 = "bloodpact_abort_new"
+    fn abort_listener(env: u64, handle: u64, mut out: u64) -> i32 = "bloodpact_abort_listener"
+    fn abort_fire_current() -> u64 = "bloodpact_abort_fire_current"
+    fn abort_aborted(handle: u64) -> i32 = "bloodpact_abort_aborted"
+    fn abort_free(handle: u64) = "bloodpact_abort_free"
+    fn create_reference(env: u64, val: u64, count: u32, mut out: u64) -> i32 = "napi_create_reference"
+    fn delete_reference(env: u64, reference: u64) -> i32 = "napi_delete_reference"
+    fn get_reference_value(env: u64, reference: u64, mut out: u64) -> i32 = "napi_get_reference_value"
+    fn call_function(
+        env: u64,
+        recv: u64,
+        func: u64,
+        argc: std.ffi.CSize,
+        @ptr argv: [u64],
+        mut out: u64,
+    ) -> i32 = "napi_call_function"
 }

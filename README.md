@@ -145,10 +145,49 @@ pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError,
 ```
 
 ```ts
-export declare function readText(path: string): Promise<string>;
+export declare function readText(path: string, options?: { signal?: AbortSignal }): Promise<string>;
 ```
 
 Arguments are copied before the call returns, and bad arguments, declared failures and crashes reject the promise. Async functions run off the JavaScript thread, so they cannot use `bloodpact.Value` or `bloodpact.Node`.
+
+Every async export takes an optional trailing `options?: { signal?: AbortSignal }` argument. The options argument is always the next argument after the Blood parameters. In TypeScript it comes after a trailing optional Blood parameter, so `readText(path, options)` and `readText(path, undefined, options)` are both clear. Only an object is read as options. Any other value there is ignored, so `paths.map(readText)` works.
+
+```js
+const controller = new AbortController();
+const pending = readText("large.txt", { signal: controller.signal });
+controller.abort();
+await pending; // rejects with signal.reason, an AbortError by default
+```
+
+If the signal is already aborted, the call never runs. If it is queued, `napi_cancel_async_work` removes it from the queue. If it is running, cancellation cancels the call's Blood cancel scope, so blocking waits such as `std.sys.Net.accept` return and `defer` blocks run. The promise rejects with the signal's reason. The abort listener is removed when the call settles. Async calls without an AbortSignal have no cancel scope or watcher overhead.
+
+Cancellation is cooperative: a CPU loop that does not check cancellation keeps running until it returns. A CPU loop can stop itself. Declare `needs { std.tasks.Tasks }`, open a `scope`, and check its token.
+
+```blood
+pub fn is_prime(n: u32) -> bool {
+    let d: u32 = 2
+    while d <= n / d {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    n > 1
+}
+
+@derive(bloodpact.Async)
+pub fn count_primes(limit: u32) -> u32 needs { std.tasks.Tasks } {
+    scope {
+        let token = std.tasks.scope_token()
+        let found: u32 = 0
+        for n in 2..limit {
+            if std.tasks.CancelToken.is_cancelled(token) { return found }
+            if is_prime(n) { found += 1 }
+        }
+        found
+    }
+}
+```
+
+An Async call holds one of libuv's four thread pool threads until it returns. A Worker cannot terminate while an Async call is blocked in `accept`.
 
 ## Services
 
